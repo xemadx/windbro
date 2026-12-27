@@ -42,7 +42,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            if let Ok(false) = windbro::platform::acquire_single_instance() {
+            if matches!(windbro::platform::acquire_single_instance(), Ok(false)) {
                 return ExitCode::SUCCESS;
             }
             #[cfg(feature = "gui")]
