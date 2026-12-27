@@ -56,9 +56,9 @@ fn app_icon() -> Option<dioxus::desktop::tao::window::Icon> {
     for y in 0..SIZE {
         for x in 0..SIZE {
             let t = (x + y) as f32 / (2 * SIZE) as f32;
-            let r = (34.0 - 79.0).mul_add(t, 79.0) as u8;
-            let g = (211.0 - 124.0).mul_add(t, 124.0) as u8;
-            let b = (238.0 - 255.0).mul_add(t, 255.0) as u8;
+            let r = (34.0_f32 - 79.0).mul_add(t, 79.0) as u8;
+            let g = (211.0_f32 - 124.0).mul_add(t, 124.0) as u8;
+            let b = (238.0_f32 - 255.0).mul_add(t, 255.0) as u8;
             // Rounded corners.
             let corner = 14.0_f32;
             let dx = (x as f32).min(SIZE as f32 - 1.0 - x as f32);
@@ -104,14 +104,14 @@ const fn ping_class(ping: Option<Option<u32>>) -> &'static str {
 #[component]
 fn App() -> Element {
     let service = use_hook(|| Service::new().ok());
-    let screen = use_signal(|| Screen::Loading);
-    let language = use_signal(|| {
+    let mut screen = use_signal(|| Screen::Loading);
+    let mut language = use_signal(|| {
         service.as_ref().map_or(Language::Fa, |s| {
             Language::from_code(&s.settings().language)
         })
     });
-    let error = use_signal(|| Option::<String>::None);
-    let notice = use_signal(|| Option::<String>::None);
+    let mut error = use_signal(|| Option::<String>::None);
+    let mut notice = use_signal(|| Option::<String>::None);
     let busy = use_signal(|| false);
     let log_lines = use_signal(Vec::<String>::new);
     let show_log = use_signal(|| false);
@@ -127,13 +127,13 @@ fn App() -> Element {
     let captcha_trail = use_signal(Vec::<(i64, i64)>::new);
 
     // Main state.
-    let session = use_signal(|| Option::<SessionInfo>::None);
-    let servers = use_signal(Vec::<DataCenter>::new);
+    let mut session = use_signal(|| Option::<SessionInfo>::None);
+    let mut servers = use_signal(Vec::<DataCenter>::new);
     let pings = use_signal(HashMap::<i64, Option<u32>>::new);
     let pinging = use_signal(|| false);
     let search = use_signal(String::new);
-    let selected_id = use_signal(|| Option::<i64>::None);
-    let status = use_signal(|| Option::<HelperStatus>::None);
+    let mut selected_id = use_signal(|| Option::<i64>::None);
+    let mut status = use_signal(|| Option::<HelperStatus>::None);
     let favorites = use_signal(|| {
         service
             .as_ref()
@@ -183,7 +183,7 @@ fn App() -> Element {
         use_future(move || {
             let service = service.clone();
             async move {
-                let Some(service) = service else {
+                let Some(service) = service.clone() else {
                     error.set(Some("WindBro could not open its data directory.".into()));
                     screen.set(Screen::Login);
                     return;
