@@ -727,7 +727,7 @@ fn validate_pipe_client(pipe: HANDLE) -> Result<()> {
     }
     let client_path = PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize]));
     let own_path =
-        std::env::current_exe().map_err(|e| Error::io("locate own executable".into(), e))?;
+        std::env::current_exe().map_err(|e| Error::io("locate own executable", e))?;
     let client_canon = client_path.canonicalize().unwrap_or(client_path);
     let own_canon = own_path.canonicalize().unwrap_or(own_path);
     if client_canon != own_canon {
@@ -845,7 +845,7 @@ impl HelperClient {
 /// Launches the elevated helper (UAC prompt) and waits until it answers.
 pub fn launch_helper() -> Result<HelperClient> {
     let pipe_name = random_pipe_name();
-    let exe = std::env::current_exe().map_err(|e| Error::io("locate own executable".into(), e))?;
+    let exe = std::env::current_exe().map_err(|e| Error::io("locate own executable", e))?;
     let verb = wide("runas");
     let file = wide_path(&exe);
     let params = wide(&format!("--helper {pipe_name}"));
