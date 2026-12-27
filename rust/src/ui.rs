@@ -111,7 +111,7 @@ fn App() -> Element {
         })
     });
     let mut error = use_signal(|| Option::<String>::None);
-    let mut notice = use_signal(|| Option::<String>::None);
+    let notice = use_signal(|| Option::<String>::None);
     let busy = use_signal(|| false);
     let log_lines = use_signal(Vec::<String>::new);
     let show_log = use_signal(|| false);
@@ -342,7 +342,7 @@ fn login_view(
     let submit = {
         let service = service.clone();
         move |_| {
-            let Some(service) = service else {
+            let Some(service) = service.clone() else {
                 error.set(Some("service unavailable".into()));
                 return;
             };
