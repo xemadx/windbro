@@ -1,6 +1,1015 @@
-//! Dioxus Desktop UI (100% Rust). Filled in by the UI module.
+//! Dioxus Desktop UI — 100% Rust (RSX), no hand-written JavaScript.
+//!
+//! Persian RTL by default with an English toggle, real flag SVGs, slider
+//! captcha, server search/ping/favorites, tray with close-to-tray, and a
+//! status that only shows Connected after the helper's real proxy probe.
+
+use crate::flags::flag_svg;
+use crate::i18n::Language;
+use crate::ipc::HelperStatus;
+use crate::models::{Captcha, DataCenter, SessionInfo};
+use crate::service::Service;
+use crate::state::ConnectionState;
+use dioxus::desktop::trayicon::{
+    init_tray_icon,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+};
+use dioxus::desktop::{
+    Config, LogicalSize, WindowBuilder, WindowCloseBehaviour, use_tray_icon_event_handler,
+    use_tray_menu_event_handler, use_window,
+};
+use dioxus::prelude::*;
+use std::collections::HashMap;
+use std::time::Duration;
+
+const FONT_CSS: &str = include_str!("../assets/fonts.css");
+const STYLE_CSS: &str = include_str!("../assets/style.css");
+/// Captcha stage width in CSS pixels; Windscribe's coordinate space is 221.
+const CAPTCHA_STAGE_WIDTH: f64 = 368.0;
+const CAPTCHA_SPACE: f64 = 221.0;
 
 /// Launches the desktop UI.
 pub fn launch() {
-    // Replaced by the full Dioxus application.
+    let window = WindowBuilder::new()
+        .with_title("WindBro")
+        .with_inner_size(LogicalSize::new(500.0, 780.0))
+        .with_min_inner_size(LogicalSize::new(420.0, 620.0))
+        .with_resizable(true);
+    let mut config = Config::new()
+        .with_window(window)
+        .with_menu(None)
+        .with_close_behaviour(WindowCloseBehaviour::WindowHides)
+        .with_background_color((7, 11, 22, 255))
+        .with_tray_icon_show_window_on_click(true);
+    if let Some(icon) = app_icon() {
+        config = config.with_icon(icon);
+    }
+    dioxus::LaunchBuilder::desktop()
+        .with_cfg(config)
+        .launch(App);
+}
+
+/// Generates a simple gradient app icon in code (no binary asset needed).
+fn app_icon() -> Option<dioxus::desktop::tao::window::Icon> {
+    const SIZE: u32 = 64;
+    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for y in 0..SIZE {
+        for x in 0..SIZE {
+            let t = (x + y) as f32 / (2 * SIZE) as f32;
+            let r = (79.0 + (34.0 - 79.0) * t) as u8;
+            let g = (124.0 + (211.0 - 124.0) * t) as u8;
+            let b = (255.0 + (238.0 - 255.0) * t) as u8;
+            // Rounded corners.
+            let corner = 14.0_f32;
+            let dx = (x as f32).min(SIZE as f32 - 1.0 - x as f32);
+            let dy = (y as f32).min(SIZE as f32 - 1.0 - y as f32);
+            let alpha = if dx < corner && dy < corner {
+                let dist = ((corner - dx).powi(2) + (corner - dy).powi(2)).sqrt();
+                if dist > corner { 0 } else { 255 }
+            } else {
+                255
+            };
+            rgba.extend_from_slice(&[r, g, b, alpha]);
+        }
+    }
+    dioxus::desktop::tao::window::Icon::from_rgba(rgba, SIZE, SIZE).ok()
+}
+
+#[derive(Clone, PartialEq)]
+enum Screen {
+    Loading,
+    Login,
+    Main,
+}
+
+fn image_data_uri(b64: &str) -> String {
+    let mime = if b64.starts_with("/9j/") {
+        "image/jpeg"
+    } else {
+        "image/png"
+    };
+    format!("data:{mime};base64,{b64}")
+}
+
+fn ping_class(ping: Option<Option<u32>>) -> &'static str {
+    match ping {
+        Some(Some(ms)) if ms < 150 => "ping good",
+        Some(Some(ms)) if ms < 350 => "ping mid",
+        Some(Some(_)) => "ping bad",
+        _ => "ping none",
+    }
+}
+
+#[component]
+fn App() -> Element {
+    let service = use_hook(|| Service::new().ok());
+    let mut screen = use_signal(|| Screen::Loading);
+    let mut language = use_signal(|| {
+        service.as_ref().map_or(Language::Fa, |s| {
+            Language::from_code(&s.settings().language)
+        })
+    });
+    let mut error = use_signal(|| Option::<String>::None);
+    let mut notice = use_signal(|| Option::<String>::None);
+    let mut busy = use_signal(|| false);
+    let mut log_lines = use_signal(Vec::<String>::new);
+    let mut show_log = use_signal(|| false);
+
+    // Login state.
+    let mut username = use_signal(String::new);
+    let mut password = use_signal(String::new);
+    let mut two_factor = use_signal(String::new);
+    let mut secure_token = use_signal(|| Option::<String>::None);
+    let mut captcha = use_signal(|| Option::<Captcha>::None);
+    let mut captcha_x = use_signal(|| 0_i64);
+    let mut captcha_dragging = use_signal(|| false);
+    let mut captcha_trail = use_signal(Vec::<(i64, i64)>::new);
+
+    // Main state.
+    let mut session = use_signal(|| Option::<SessionInfo>::None);
+    let mut servers = use_signal(Vec::<DataCenter>::new);
+    let mut pings = use_signal(HashMap::<i64, Option<u32>>::new);
+    let mut pinging = use_signal(|| false);
+    let mut search = use_signal(String::new);
+    let mut selected_id = use_signal(|| Option::<i64>::None);
+    let mut status = use_signal(|| Option::<HelperStatus>::None);
+    let mut favorites = use_signal(|| {
+        service
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.settings().favorites)
+    });
+    let mut allow_lan = use_signal(|| service.as_ref().is_some_and(|s| s.settings().allow_lan));
+    let mut kill_switch = use_signal(|| service.as_ref().is_some_and(|s| s.settings().kill_switch));
+
+    let lang = language();
+    let t = |fa: &'static str, en: &'static str| lang.pick(fa, en);
+
+    // Tray icon with Show / Quit.
+    let window = use_window();
+    use_hook(|| {
+        let menu = Menu::new();
+        let show = MenuItem::with_id("show", "نمایش WindBro", true, None);
+        let quit = MenuItem::with_id("quit", "خروج", true, None);
+        let _ = menu.append_items(&[&show, &PredefinedMenuItem::separator(), &quit]);
+        let _tray = init_tray_icon(menu, None);
+    });
+    {
+        let window = window.clone();
+        use_tray_menu_event_handler(move |event| match event.id.0.as_str() {
+            "show" => {
+                window.window.set_visible(true);
+                window.window.set_focus();
+            }
+            "quit" => std::process::exit(0),
+            _ => {}
+        });
+    }
+    {
+        let window = window.clone();
+        use_tray_icon_event_handler(move |event| {
+            if matches!(
+                event,
+                dioxus::desktop::trayicon::TrayIconEvent::Click { .. }
+            ) {
+                window.window.set_visible(true);
+                window.window.set_focus();
+            }
+        });
+    }
+
+    // Initial load: stored session -> server list, else login.
+    {
+        let service = service.clone();
+        use_future(move || {
+            let service = service.clone();
+            async move {
+                let Some(service) = service else {
+                    error.set(Some("WindBro could not open its data directory.".into()));
+                    screen.set(Screen::Login);
+                    return;
+                };
+                if service.stored_session().is_none() {
+                    screen.set(Screen::Login);
+                    return;
+                }
+                match service.load_servers().await {
+                    Ok((info, list)) => {
+                        session.set(Some(info));
+                        if let Some(last) = service.settings().last_server_id {
+                            selected_id.set(Some(last));
+                        }
+                        servers.set(list);
+                        screen.set(Screen::Main);
+                    }
+                    Err(err) => {
+                        error.set(Some(err.to_string()));
+                        screen.set(Screen::Login);
+                    }
+                }
+            }
+        });
+    }
+
+    // Status polling while the helper exists.
+    {
+        let service = service.clone();
+        use_future(move || {
+            let service = service.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if let Some(service) = &service {
+                        if let Some(current) = service.status().await {
+                            status.set(Some(current));
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    let push_log = move |line: String| {
+        log_lines.with_mut(|lines| {
+            lines.push(line);
+            if lines.len() > 200 {
+                lines.drain(..lines.len() - 200);
+            }
+        });
+    };
+
+    let toggle_language = {
+        let service = service.clone();
+        move |_| {
+            let next = match language() {
+                Language::Fa => Language::En,
+                Language::En => Language::Fa,
+            };
+            language.set(next);
+            if let Some(service) = &service {
+                let _ = service.update_settings(|settings| {
+                    settings.language = next.code().into();
+                });
+            }
+        }
+    };
+
+    rsx! {
+        style { "{FONT_CSS}" }
+        style { "{STYLE_CSS}" }
+        div {
+            class: "app",
+            dir: lang.dir(),
+            lang: lang.code(),
+            header {
+                div { class: "logo", "🌬" }
+                div {
+                    div { class: "title", "WindBro" }
+                    div { class: "subtitle",
+                        {t("کلاینت غیررسمی Windscribe — پروکسی HTTPS روی پورت ۴۴۳",
+                           "Unofficial Windscribe client — HTTPS proxy on port 443")}
+                    }
+                }
+                div { class: "spacer" }
+                button { class: "chip-btn", onclick: toggle_language,
+                    {t("English", "فارسی")}
+                }
+            }
+            if let Some(message) = error() {
+                div { class: "error", "{message}" }
+            }
+            if let Some(message) = notice() {
+                div { class: "notice", "{message}" }
+            }
+            match screen() {
+                Screen::Loading => rsx! {
+                    div { class: "login-wrap",
+                        div { class: "empty",
+                            div { class: "spinner", style: "margin: 0 auto 14px;" }
+                            {t("در حال بارگذاری…", "Loading…")}
+                        }
+                    }
+                },
+                Screen::Login => login_view(
+                    service.clone(), lang, busy, error, notice, screen, session, servers,
+                    selected_id, username, password, two_factor, secure_token, captcha,
+                    captcha_x, captcha_dragging, captcha_trail, push_log,
+                ),
+                Screen::Main => main_view(
+                    service.clone(), lang, busy, error, notice, screen, session, servers,
+                    pings, pinging, search, selected_id, status, favorites, allow_lan,
+                    kill_switch, log_lines, show_log, push_log,
+                ),
+            }
+            footer {
+                span { "WindBro {crate::VERSION}" }
+                span { "·" }
+                span { "sing-box {crate::ipc::SING_BOX_VERSION}" }
+                div { class: "spacer" }
+                span {
+                    {t("بدون امضای کد — SmartScreen ممکن است هشدار بدهد",
+                       "Unsigned build — SmartScreen may warn")}
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn login_view(
+    service: Option<Service>,
+    lang: Language,
+    mut busy: Signal<bool>,
+    mut error: Signal<Option<String>>,
+    mut notice: Signal<Option<String>>,
+    mut screen: Signal<Screen>,
+    mut session: Signal<Option<SessionInfo>>,
+    mut servers: Signal<Vec<DataCenter>>,
+    mut selected_id: Signal<Option<i64>>,
+    mut username: Signal<String>,
+    mut password: Signal<String>,
+    mut two_factor: Signal<String>,
+    mut secure_token: Signal<Option<String>>,
+    mut captcha: Signal<Option<Captcha>>,
+    mut captcha_x: Signal<i64>,
+    mut captcha_dragging: Signal<bool>,
+    mut captcha_trail: Signal<Vec<(i64, i64)>>,
+    push_log: impl Fn(String) + Copy + 'static,
+) -> Element {
+    let t = |fa: &'static str, en: &'static str| lang.pick(fa, en);
+    let captcha_state = captcha();
+
+    let submit = {
+        let service = service.clone();
+        move |_| {
+            let Some(service) = service.clone() else {
+                error.set(Some("service unavailable".into()));
+                return;
+            };
+            if username().trim().is_empty() || password().is_empty() {
+                error.set(Some(
+                    t(
+                        "نام کاربری و رمز عبور را وارد کن.",
+                        "Enter username and password.",
+                    )
+                    .into(),
+                ));
+                return;
+            }
+            busy.set(true);
+            error.set(None);
+            notice.set(None);
+            spawn(async move {
+                // Step 1: auth token (+ captcha) when we do not have one yet.
+                if secure_token().is_none() && captcha().is_none() {
+                    match service.request_auth_token(&username(), &password()).await {
+                        Ok(auth) => {
+                            secure_token.set(auth.token);
+                            if let Some(cap) = auth.captcha {
+                                captcha.set(Some(cap));
+                                captcha_x.set(0);
+                                captcha_trail.set(Vec::new());
+                                busy.set(false);
+                                notice.set(Some(
+                                    t(
+                                        "قطعه را بکش تا روی جای خالی قرار بگیرد، بعد دوباره ورود را بزن.",
+                                        "Drag the piece into the gap, then press Sign in again.",
+                                    )
+                                    .into(),
+                                ));
+                                return;
+                            }
+                        }
+                        Err(err) => {
+                            busy.set(false);
+                            error.set(Some(err.to_string()));
+                            return;
+                        }
+                    }
+                }
+                // Step 2: create the session.
+                let trail = captcha_trail();
+                let trail_x: Vec<i64> = trail.iter().map(|p| p.0).collect();
+                let trail_y: Vec<i64> = trail.iter().map(|p| p.1).collect();
+                let solution = captcha().map(|_| captcha_x());
+                let code = two_factor();
+                let result = service
+                    .create_session(
+                        &username(),
+                        &password(),
+                        secure_token().as_deref(),
+                        solution,
+                        if trail_x.is_empty() {
+                            None
+                        } else {
+                            Some(&trail_x)
+                        },
+                        if trail_y.is_empty() {
+                            None
+                        } else {
+                            Some(&trail_y)
+                        },
+                        if code.trim().is_empty() {
+                            None
+                        } else {
+                            Some(code.trim())
+                        },
+                    )
+                    .await;
+                match result {
+                    Ok(info) => {
+                        push_log(format!("signed in as {}", info.username));
+                        password.set(String::new());
+                        two_factor.set(String::new());
+                        captcha.set(None);
+                        secure_token.set(None);
+                        match service.load_servers().await {
+                            Ok((info, list)) => {
+                                session.set(Some(info));
+                                if let Some(last) = service.settings().last_server_id {
+                                    selected_id.set(Some(last));
+                                }
+                                servers.set(list);
+                                screen.set(Screen::Main);
+                            }
+                            Err(err) => error.set(Some(err.to_string())),
+                        }
+                    }
+                    Err(err) => {
+                        // A failed attempt invalidates token/captcha.
+                        captcha.set(None);
+                        secure_token.set(None);
+                        error.set(Some(err.to_string()));
+                    }
+                }
+                busy.set(false);
+            });
+        }
+    };
+
+    let captcha_element = captcha_state.map(|cap| {
+        let bg = image_data_uri(&cap.background_b64);
+        let piece = image_data_uri(&cap.slider_b64);
+        let scale = CAPTCHA_STAGE_WIDTH / CAPTCHA_SPACE;
+        let piece_left = captcha_x() as f64 * scale;
+        let piece_top = cap.top as f64 * scale;
+        rsx! {
+            div { class: "captcha-box",
+                div {
+                    class: "captcha-stage",
+                    style: "background-image: url({bg}); width: {CAPTCHA_STAGE_WIDTH}px; margin: 0 auto;",
+                    onmousedown: move |evt| {
+                        captcha_dragging.set(true);
+                        let x = evt.element_coordinates().x / scale;
+                        captcha_x.set(x.clamp(0.0, CAPTCHA_SPACE) as i64);
+                        captcha_trail.set(vec![(captcha_x(), 0)]);
+                    },
+                    onmousemove: move |evt| {
+                        if captcha_dragging() {
+                            let coords = evt.element_coordinates();
+                            let x = (coords.x / scale).clamp(0.0, CAPTCHA_SPACE) as i64;
+                            let y = (coords.y / scale) as i64;
+                            captcha_x.set(x);
+                            captcha_trail.with_mut(|trail| {
+                                if trail.len() < 50 {
+                                    trail.push((x, y.clamp(-50, 400)));
+                                }
+                            });
+                        }
+                    },
+                    onmouseup: move |_| captcha_dragging.set(false),
+                    onmouseleave: move |_| captcha_dragging.set(false),
+                    img {
+                        class: "captcha-piece",
+                        src: "{piece}",
+                        style: "left: {piece_left}px; top: {piece_top}px; width: 83px;",
+                        draggable: false,
+                    }
+                }
+                div { class: "captcha-hint",
+                    {t("قطعه‌ی پازل را بکش و روی جای درست رها کن",
+                       "Drag the puzzle piece into place")}
+                }
+            }
+        }
+    });
+
+    rsx! {
+        div { class: "login-wrap",
+            div { class: "card login-card",
+                h2 { {t("ورود به Windscribe", "Sign in to Windscribe")} }
+                p {
+                    {t("رمز عبور و کد دو مرحله‌ای هیچ‌وقت ذخیره یا لاگ نمی‌شوند؛ فقط هش نشست با DPAPI ویندوز نگهداری می‌شود.",
+                       "Your password and 2FA code are never stored or logged; only the session hash is kept, DPAPI-encrypted.")}
+                }
+                div { class: "field",
+                    label { {t("نام کاربری", "Username")} }
+                    input {
+                        value: "{username}",
+                        autocomplete: "username",
+                        oninput: move |evt| username.set(evt.value()),
+                    }
+                }
+                div { class: "field",
+                    label { {t("رمز عبور", "Password")} }
+                    input {
+                        r#type: "password",
+                        value: "{password}",
+                        autocomplete: "current-password",
+                        oninput: move |evt| password.set(evt.value()),
+                    }
+                }
+                div { class: "field",
+                    label { {t("کد دو مرحله‌ای (اگر داری)", "2FA code (if enabled)")} }
+                    input {
+                        value: "{two_factor}",
+                        inputmode: "numeric",
+                        autocomplete: "one-time-code",
+                        oninput: move |evt| two_factor.set(evt.value()),
+                    }
+                }
+                if let Some(element) = captcha_element {
+                    {element}
+                }
+                button {
+                    class: "btn",
+                    disabled: busy(),
+                    onclick: submit,
+                    if busy() {
+                        {t("در حال ورود…", "Signing in…")}
+                    } else {
+                        {t("ورود", "Sign in")}
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn main_view(
+    service: Option<Service>,
+    lang: Language,
+    mut busy: Signal<bool>,
+    mut error: Signal<Option<String>>,
+    mut notice: Signal<Option<String>>,
+    mut screen: Signal<Screen>,
+    mut session: Signal<Option<SessionInfo>>,
+    mut servers: Signal<Vec<DataCenter>>,
+    mut pings: Signal<HashMap<i64, Option<u32>>>,
+    mut pinging: Signal<bool>,
+    mut search: Signal<String>,
+    mut selected_id: Signal<Option<i64>>,
+    mut status: Signal<Option<HelperStatus>>,
+    mut favorites: Signal<Vec<i64>>,
+    mut allow_lan: Signal<bool>,
+    mut kill_switch: Signal<bool>,
+    log_lines: Signal<Vec<String>>,
+    mut show_log: Signal<bool>,
+    push_log: impl Fn(String) + Copy + 'static,
+) -> Element {
+    let t = |fa: &'static str, en: &'static str| lang.pick(fa, en);
+    let current_status = status();
+    let state = current_status
+        .as_ref()
+        .map_or(ConnectionState::Disconnected, |s| s.state.clone());
+    let connected = state.is_connected();
+    let state_busy = state.is_busy() || busy();
+    let public_ip = match &state {
+        ConnectionState::Connected { public_ip } => public_ip.clone(),
+        _ => None,
+    };
+    let status_label = current_status
+        .as_ref()
+        .and_then(|s| s.label.clone())
+        .unwrap_or_default();
+
+    let (status_title, status_sub) = match &state {
+        ConnectionState::Disconnected => (
+            t("قطع است", "Disconnected"),
+            t(
+                "یک سرور انتخاب کن و دکمه‌ی اتصال را بزن.",
+                "Pick a server and press connect.",
+            )
+            .to_owned(),
+        ),
+        ConnectionState::Connecting => (
+            t("در حال اتصال…", "Connecting…"),
+            t(
+                "منتظر تأیید مدیر سیستم و تست واقعی مسیر پروکسی هستیم.",
+                "Waiting for admin approval and a real proxy-path probe.",
+            )
+            .to_owned(),
+        ),
+        ConnectionState::Connected { .. } => (t("متصل است", "Connected"), status_label.clone()),
+        ConnectionState::Reconnecting => (
+            t("در حال اتصال دوباره…", "Reconnecting…"),
+            t(
+                "موتور قطع شد؛ WindBro دارد خودش وصلش می‌کند.",
+                "The engine dropped; WindBro is restarting it.",
+            )
+            .to_owned(),
+        ),
+        ConnectionState::Failed { message } => {
+            (t("اتصال ناموفق بود", "Connection failed"), message.clone())
+        }
+    };
+
+    let connect_to = {
+        let service = service.clone();
+        move |server: DataCenter| {
+            let Some(service) = service.clone() else {
+                return;
+            };
+            busy.set(true);
+            error.set(None);
+            notice.set(None);
+            selected_id.set(Some(server.id));
+            push_log(format!(
+                "connecting to {} — {}",
+                server.country_name,
+                server.display_name()
+            ));
+            spawn(async move {
+                match service.connect(server).await {
+                    Ok(new_status) => {
+                        push_log(format!("helper state: {:?}", new_status.state));
+                        status.set(Some(new_status));
+                    }
+                    Err(err) => {
+                        push_log(format!("connect failed: {err}"));
+                        error.set(Some(err.to_string()));
+                    }
+                }
+                busy.set(false);
+            });
+        }
+    };
+
+    let power_click = {
+        let service = service.clone();
+        let connect_to = connect_to.clone();
+        move |_| {
+            if connected || state_busy {
+                let Some(service) = service.clone() else {
+                    return;
+                };
+                busy.set(true);
+                spawn(async move {
+                    match service.disconnect().await {
+                        Ok(new_status) => status.set(Some(new_status)),
+                        Err(err) => error.set(Some(err.to_string())),
+                    }
+                    busy.set(false);
+                });
+                return;
+            }
+            let list = servers();
+            let chosen = selected_id()
+                .and_then(|id| list.iter().find(|s| s.id == id).cloned())
+                .or_else(|| list.first().cloned());
+            match chosen {
+                Some(server) => connect_to(server),
+                None => error.set(Some(
+                    t(
+                        "سروری برای اتصال نیست.",
+                        "No server available to connect to.",
+                    )
+                    .into(),
+                )),
+            }
+        }
+    };
+
+    let ping_click = {
+        let service = service.clone();
+        move |_| {
+            let Some(service) = service.clone() else {
+                return;
+            };
+            pinging.set(true);
+            let list = servers();
+            spawn(async move {
+                let results = service.ping_all(&list).await;
+                pings.set(results);
+                pinging.set(false);
+            });
+        }
+    };
+
+    let fastest_click = {
+        let connect_to = connect_to.clone();
+        move |_| {
+            let list = servers();
+            let ping_map = pings();
+            let best = list
+                .iter()
+                .filter_map(|s| ping_map.get(&s.id).copied().flatten().map(|ms| (ms, s)))
+                .min_by_key(|(ms, _)| *ms)
+                .map(|(_, s)| s.clone());
+            match best {
+                Some(server) => connect_to(server),
+                None => notice.set(Some(
+                    t(
+                        "اول «پینگ همه» را بزن تا سریع‌ترین سرور معلوم شود.",
+                        "Run “Ping all” first so the fastest server is known.",
+                    )
+                    .into(),
+                )),
+            }
+        }
+    };
+
+    let refresh_click = {
+        let service = service.clone();
+        move |_| {
+            let Some(service) = service.clone() else {
+                return;
+            };
+            busy.set(true);
+            spawn(async move {
+                match service.load_servers().await {
+                    Ok((info, list)) => {
+                        session.set(Some(info));
+                        servers.set(list);
+                    }
+                    Err(err) => error.set(Some(err.to_string())),
+                }
+                busy.set(false);
+            });
+        }
+    };
+
+    let sign_out_click = {
+        let service = service.clone();
+        move |_| {
+            let Some(service) = service.clone() else {
+                return;
+            };
+            busy.set(true);
+            spawn(async move {
+                match service.sign_out().await {
+                    Ok(()) => {
+                        session.set(None);
+                        servers.set(Vec::new());
+                        status.set(None);
+                        screen.set(Screen::Login);
+                    }
+                    Err(err) => {
+                        // Local session is cleared even if the server call failed.
+                        session.set(None);
+                        servers.set(Vec::new());
+                        status.set(None);
+                        screen.set(Screen::Login);
+                        error.set(Some(err.to_string()));
+                    }
+                }
+                busy.set(false);
+            });
+        }
+    };
+
+    let diagnostics_click = {
+        let service = service.clone();
+        move |_| {
+            let Some(service) = service.clone() else {
+                return;
+            };
+            match service.export_diagnostics(&log_lines()) {
+                Ok(path) => notice.set(Some(format!(
+                    "{} {path}",
+                    t("فایل تشخیص ذخیره شد:", "Diagnostics saved to:")
+                ))),
+                Err(err) => error.set(Some(err.to_string())),
+            }
+        }
+    };
+
+    // Filter + sort: favorites first, then by ping, then name.
+    let query = search().to_lowercase();
+    let ping_map = pings();
+    let favs = favorites();
+    let mut visible: Vec<DataCenter> = servers()
+        .into_iter()
+        .filter(|s| {
+            query.is_empty()
+                || s.country_name.to_lowercase().contains(&query)
+                || s.city.to_lowercase().contains(&query)
+                || s.nick.to_lowercase().contains(&query)
+                || s.country_code.to_lowercase().contains(&query)
+        })
+        .collect();
+    visible.sort_by(|a, b| {
+        let fav_a = favs.contains(&a.id);
+        let fav_b = favs.contains(&b.id);
+        fav_b
+            .cmp(&fav_a)
+            .then_with(|| {
+                let pa = ping_map.get(&a.id).copied().flatten().unwrap_or(u32::MAX);
+                let pb = ping_map.get(&b.id).copied().flatten().unwrap_or(u32::MAX);
+                pa.cmp(&pb)
+            })
+            .then_with(|| a.country_name.cmp(&b.country_name))
+            .then_with(|| a.city.cmp(&b.city))
+    });
+    let fastest_id = visible
+        .iter()
+        .filter_map(|s| ping_map.get(&s.id).copied().flatten().map(|ms| (ms, s.id)))
+        .min_by_key(|(ms, _)| *ms)
+        .map(|(_, id)| id);
+
+    let account_line = session().map_or_else(String::new, |info| {
+        let plan = if info.is_premium {
+            t("پریمیوم", "Premium")
+        } else {
+            t("رایگان", "Free")
+        };
+        format!("{} · {plan}", info.username)
+    });
+
+    rsx! {
+        div { class: "card",
+            div { class: "status-row",
+                button {
+                    class: if connected { "power on" } else if state_busy { "power busy" } else { "power" },
+                    onclick: power_click,
+                    "⏻"
+                }
+                div {
+                    div { class: "status-title", "{status_title}" }
+                    div { class: "status-sub",
+                        "{status_sub}"
+                        if let Some(ip) = public_ip {
+                            br {}
+                            {t("آی‌پی عمومی: ", "Public IP: ")}
+                            span { class: "ip", "{ip}" }
+                        }
+                        if let Some(current) = &current_status {
+                            if current.kill_switch_active {
+                                br {}
+                                {t("کیل‌سوییچ فعال است", "Kill switch is active")}
+                            }
+                        }
+                    }
+                }
+                div { class: "spacer" }
+                div { class: "status-sub", "{account_line}" }
+            }
+        }
+        div { class: "toolbar",
+            div { class: "search",
+                span { "🔍" }
+                input {
+                    placeholder: t("جست‌وجوی کشور یا شهر…", "Search country or city…"),
+                    value: "{search}",
+                    oninput: move |evt| search.set(evt.value()),
+                }
+            }
+            button { class: "btn secondary", disabled: pinging(), onclick: ping_click,
+                if pinging() {
+                    {t("در حال پینگ…", "Pinging…")}
+                } else {
+                    {t("پینگ همه", "Ping all")}
+                }
+            }
+            button { class: "btn", disabled: state_busy, onclick: fastest_click,
+                {t("سریع‌ترین", "Fastest")}
+            }
+            button { class: "btn secondary", disabled: busy(), onclick: refresh_click,
+                {t("تازه‌سازی", "Refresh")}
+            }
+        }
+        div { class: "server-list",
+            if visible.is_empty() {
+                div { class: "empty",
+                    {t("سروری پیدا نشد.", "No servers found.")}
+                }
+            }
+            for server in visible {
+                {
+                    let id = server.id;
+                    let is_fav = favs.contains(&id);
+                    let ping = ping_map.get(&id).copied();
+                    let ping_text = match ping {
+                        Some(Some(ms)) => format!("{ms} ms"),
+                        Some(None) => t("بدون پاسخ", "no reply").to_owned(),
+                        None => "—".to_owned(),
+                    };
+                    let flag = flag_svg(&server.country_code);
+                    let connect_to_row = connect_to.clone();
+                    let server_for_click = server.clone();
+                    let service_for_fav = service.clone();
+                    rsx! {
+                        div {
+                            key: "{id}",
+                            class: if selected_id() == Some(id) { "server selected" } else { "server" },
+                            onclick: move |_| {
+                                selected_id.set(Some(id));
+                                if !connected {
+                                    connect_to_row(server_for_click.clone());
+                                }
+                            },
+                            div { class: "flag",
+                                if let Some(svg) = flag {
+                                    div { dangerous_inner_html: svg }
+                                } else {
+                                    div { class: "flag-fallback", "🌐" }
+                                }
+                            }
+                            div { class: "server-main",
+                                div { class: "server-name",
+                                    "{server.country_name}"
+                                    if server.pro_only {
+                                        " "
+                                        span { class: "badge", "PRO" }
+                                    }
+                                    if fastest_id == Some(id) {
+                                        " "
+                                        span { class: "badge fast", {t("سریع‌ترین", "FASTEST")} }
+                                    }
+                                }
+                                div { class: "server-meta", "{server.display_name()}" }
+                            }
+                            span { class: ping_class(ping), "{ping_text}" }
+                            button {
+                                class: if is_fav { "star fav" } else { "star" },
+                                onclick: move |evt| {
+                                    evt.stop_propagation();
+                                    let mut next = favorites();
+                                    if next.contains(&id) {
+                                        next.retain(|fav| *fav != id);
+                                    } else {
+                                        next.push(id);
+                                    }
+                                    favorites.set(next.clone());
+                                    if let Some(service) = &service_for_fav {
+                                        let _ = service.update_settings(|settings| {
+                                            settings.favorites = next;
+                                        });
+                                    }
+                                },
+                                if is_fav { "★" } else { "☆" }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        div { class: "card", style: "padding: 13px 18px;",
+            div { class: "settings",
+                label { class: "toggle",
+                    input {
+                        r#type: "checkbox",
+                        checked: kill_switch(),
+                        onchange: {
+                            let service = service.clone();
+                            move |evt: Event<FormData>| {
+                                let value = evt.checked();
+                                kill_switch.set(value);
+                                if let Some(service) = &service {
+                                    let _ = service.update_settings(|s| s.kill_switch = value);
+                                }
+                            }
+                        },
+                    }
+                    {t("کیل‌سوییچ (قطع ترافیک هنگام افت موتور)", "Kill switch (block traffic if the engine drops)")}
+                }
+                label { class: "toggle",
+                    input {
+                        r#type: "checkbox",
+                        checked: allow_lan(),
+                        onchange: {
+                            let service = service.clone();
+                            move |evt: Event<FormData>| {
+                                let value = evt.checked();
+                                allow_lan.set(value);
+                                if let Some(service) = &service {
+                                    let _ = service.update_settings(|s| s.allow_lan = value);
+                                }
+                            }
+                        },
+                    }
+                    {t("دسترسی مستقیم به شبکه‌ی محلی (LAN)", "Direct LAN access")}
+                }
+                div { class: "spacer" }
+                button { class: "chip-btn", onclick: diagnostics_click,
+                    {t("خروجی تشخیص", "Diagnostics")}
+                }
+                button {
+                    class: "chip-btn",
+                    onclick: move |_| show_log.set(!show_log()),
+                    {t("لاگ", "Log")}
+                }
+                button { class: "chip-btn", disabled: busy(), onclick: sign_out_click,
+                    {t("خروج از حساب", "Sign out")}
+                }
+            }
+            if show_log() {
+                div { class: "log", style: "margin-top: 12px;",
+                    for line in log_lines() {
+                        div { "{line}" }
+                    }
+                }
+            }
+        }
+    }
 }

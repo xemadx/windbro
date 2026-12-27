@@ -36,10 +36,10 @@ pub fn engine_dir() -> PathBuf {
 
 /// SHA-256 of a file, hex encoded.
 pub fn sha256_file(path: &Path) -> Result<String> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| Error::io(format!("open {}", path.display()), e))?;
+    let mut file =
+        std::fs::File::open(path).map_err(|e| Error::io(format!("open {}", path.display()), e))?;
     let mut hasher = Sha256::new();
-    let mut buffer = [0_u8; 64 * 1024];
+    let mut buffer = vec![0_u8; 64 * 1024];
     loop {
         let read = file
             .read(&mut buffer)
@@ -66,7 +66,11 @@ fn verify_file(path: &Path, expected_sha256: &str, label: &str) -> Result<()> {
 pub fn verify_engine(dir: &Path) -> Result<PathBuf> {
     let exe = dir.join("sing-box.exe");
     verify_file(&exe, SING_BOX_EXE_SHA256, "sing-box.exe")?;
-    verify_file(&dir.join("libcronet.dll"), LIBCRONET_SHA256, "libcronet.dll")?;
+    verify_file(
+        &dir.join("libcronet.dll"),
+        LIBCRONET_SHA256,
+        "libcronet.dll",
+    )?;
     verify_file(&dir.join("wintun.dll"), WINTUN_DLL_SHA256, "wintun.dll")?;
     Ok(exe)
 }
@@ -101,7 +105,10 @@ fn percent_encode(value: &str) -> String {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(char::from(byte));
             }
-            _ => out.push_str(&format!("%{byte:02X}")),
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{byte:02X}");
+            }
         }
     }
     out
@@ -234,10 +241,10 @@ impl Helper {
                 kill_switch,
                 label,
             }),
-            HelperRequest::Disconnect => self.disconnect(),
+            HelperRequest::Disconnect => Ok(self.disconnect()),
             HelperRequest::Status => Ok(self.status()),
             HelperRequest::Shutdown => {
-                let status = self.disconnect();
+                let status = Ok(self.disconnect());
                 crate::platform::request_helper_exit();
                 status
             }
@@ -288,7 +295,7 @@ impl Helper {
         }
     }
 
-    fn disconnect(&self) -> Result<HelperStatus> {
+    fn disconnect(&self) -> HelperStatus {
         {
             let mut inner = self.lock();
             inner.stopping = true;
@@ -300,11 +307,11 @@ impl Helper {
         self.stop_child();
         let mut inner = self.lock();
         if let Some(guard) = inner.kill_switch.take() {
-            drop(guard);
+            drop(guard); // kill-switch guard implements Drop on Windows
         }
         drop(inner);
         crate::platform::flush_dns();
-        Ok(self.status())
+        self.status()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -343,8 +350,8 @@ impl Helper {
 
         let dir = engine_dir();
         let engine_exe = verify_engine(&dir)?;
-        let app_exe = std::env::current_exe()
-            .map_err(|e| Error::io("resolve own executable path", e))?;
+        let app_exe =
+            std::env::current_exe().map_err(|e| Error::io("resolve own executable path", e))?;
         let data_dir = crate::platform::protected_data_dir()?;
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| Error::io("create protected data directory", e))?;
@@ -360,7 +367,7 @@ impl Helper {
             }
         } else {
             let guard = self.lock().kill_switch.take();
-            drop(guard);
+            drop(guard); // kill-switch guard implements Drop on Windows
         }
 
         let resolved = resolve_hosts(&hostnames)?;
@@ -379,8 +386,7 @@ impl Helper {
             serde_json::to_string(&config).map_err(|e| Error::json("serialize config", e))?;
 
         let run_dir = data_dir.join("run");
-        std::fs::create_dir_all(&run_dir)
-            .map_err(|e| Error::io("create run directory", e))?;
+        std::fs::create_dir_all(&run_dir).map_err(|e| Error::io("create run directory", e))?;
         let config_path = run_dir.join(format!(
             "config-{}-{}.json",
             std::process::id(),
@@ -469,7 +475,9 @@ impl Helper {
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(Error::Engine("sing-box output closed during startup".into()));
+                    return Err(Error::Engine(
+                        "sing-box output closed during startup".into(),
+                    ));
                 }
             }
         }
@@ -497,46 +505,48 @@ impl Helper {
     fn spawn_supervisor(&self) {
         let helper = self.clone();
         let generation = self.lock().generation;
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_millis(500));
-            let (stopping, current_generation, child_alive) = {
-                let mut inner = helper.lock();
-                if inner.generation != generation || inner.stopping {
-                    return;
-                }
-                let alive = match inner.child.as_mut() {
-                    Some(child) => matches!(child.try_wait(), Ok(None)),
-                    None => false,
+        std::thread::spawn(move || {
+            loop {
+                std::thread::sleep(Duration::from_millis(500));
+                let (stopping, current_generation, child_alive) = {
+                    let mut inner = helper.lock();
+                    if inner.generation != generation || inner.stopping {
+                        return;
+                    }
+                    let alive = inner
+                        .child
+                        .as_mut()
+                        .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+                    (inner.stopping, inner.generation, alive)
                 };
-                (inner.stopping, inner.generation, alive)
-            };
-            if stopping || current_generation != generation {
-                return;
-            }
-            if child_alive {
-                continue;
-            }
-            // Engine died. The kill switch (when enabled) keeps traffic
-            // blocked while we restart; without it this window can leak,
-            // which the UI and README state plainly.
-            {
-                let mut inner = helper.lock();
-                if inner.target.is_none() {
+                if stopping || current_generation != generation {
                     return;
                 }
-                inner.state = ConnectionState::Reconnecting;
-                inner.restarts += 1;
-                if inner.restarts > 5 {
-                    inner.state = ConnectionState::Failed {
-                        message: "tunnel engine keeps stopping".into(),
-                    };
-                    return;
+                if child_alive {
+                    continue;
                 }
-            }
-            helper.stop_child();
-            std::thread::sleep(Duration::from_millis(250));
-            if helper.launch_and_probe().is_err() {
-                std::thread::sleep(Duration::from_secs(2));
+                // Engine died. The kill switch (when enabled) keeps traffic
+                // blocked while we restart; without it this window can leak,
+                // which the UI and README state plainly.
+                {
+                    let mut inner = helper.lock();
+                    if inner.target.is_none() {
+                        return;
+                    }
+                    inner.state = ConnectionState::Reconnecting;
+                    inner.restarts += 1;
+                    if inner.restarts > 5 {
+                        inner.state = ConnectionState::Failed {
+                            message: "tunnel engine keeps stopping".into(),
+                        };
+                        return;
+                    }
+                }
+                helper.stop_child();
+                std::thread::sleep(Duration::from_millis(250));
+                if helper.launch_and_probe().is_err() {
+                    std::thread::sleep(Duration::from_secs(2));
+                }
             }
         });
     }
@@ -570,7 +580,10 @@ pub fn run_helper(pipe_name: &str) -> Result<()> {
 }
 
 /// Writes one IPC request and reads one response over an open stream.
-pub fn exchange<S: Read + Write>(stream: &mut S, request: &HelperRequest) -> Result<HelperResponse> {
+pub fn exchange<S: Read + Write>(
+    stream: &mut S,
+    request: &HelperRequest,
+) -> Result<HelperResponse> {
     let mut line =
         serde_json::to_string(request).map_err(|e| Error::json("serialize request", e))?;
     line.push('\n');

@@ -1,5 +1,7 @@
-//! Platform layer. Windows gets DPAPI, UAC elevation, named-pipe IPC with
-//! client validation, Job Objects and the kill switch. Other platforms get
+//! Platform layer.
+//!
+//! Windows gets DPAPI, UAC elevation, named-pipe IPC with client
+//! validation, Job Objects and the kill switch. Other platforms get
 //! development stubs so the core logic and tests run anywhere.
 
 use crate::error::{Error, Result};
@@ -58,6 +60,7 @@ pub fn write_protected_file(path: &std::path::Path, contents: &[u8]) -> Result<(
 }
 
 /// Hides the console window for a child process on Windows.
+#[allow(clippy::missing_const_for_fn)]
 pub fn hide_console(command: &mut Command) {
     #[cfg(windows)]
     {
@@ -72,6 +75,7 @@ pub fn hide_console(command: &mut Command) {
 }
 
 /// Flushes the DNS resolver cache after tunnel changes.
+#[allow(clippy::missing_const_for_fn)]
 pub fn flush_dns() {
     #[cfg(windows)]
     {
@@ -119,9 +123,13 @@ mod stub {
     /// Job Object guard stub.
     pub struct JobGuard;
 
+    impl Drop for JobGuard {
+        fn drop(&mut self) {}
+    }
+
     impl JobGuard {
         /// Assigns a child to a kill-on-close job. Stub off Windows.
-        pub fn assign(_child: &Child) -> Option<Self> {
+        pub const fn assign(_child: &Child) -> Option<Self> {
             None
         }
     }
@@ -129,9 +137,13 @@ mod stub {
     /// Kill-switch guard stub.
     pub struct KillSwitchGuard;
 
+    impl Drop for KillSwitchGuard {
+        fn drop(&mut self) {}
+    }
+
     impl KillSwitchGuard {
         /// Applies kill-switch rules. Stub off Windows: reports inactive.
-        pub fn apply(
+        pub const fn apply(
             _engine_path: &Path,
             _app_path: &Path,
             _allow_lan: bool,
@@ -142,12 +154,12 @@ mod stub {
 
     /// Whether this process is elevated.
     #[must_use]
-    pub fn is_elevated() -> bool {
+    pub const fn is_elevated() -> bool {
         false
     }
 
     /// Acquires the single-instance lock. Stub off Windows.
-    pub fn acquire_single_instance() -> Result<bool> {
+    pub const fn acquire_single_instance() -> Result<bool> {
         Ok(true)
     }
 

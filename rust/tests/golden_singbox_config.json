@@ -1,0 +1,152 @@
+{
+  "dns": {
+    "final": "dns-remote",
+    "rules": [
+      {
+        "action": "predefined",
+        "query_type": [
+          "AAAA"
+        ],
+        "rcode": "NOERROR"
+      },
+      {
+        "action": "route",
+        "domain_suffix": [
+          "msftconnecttest.com",
+          "msftncsi.com",
+          "windscribe.com"
+        ],
+        "server": "dns-remote"
+      },
+      {
+        "action": "route",
+        "query_type": [
+          "A"
+        ],
+        "rewrite_ttl": 60,
+        "server": "dns-fake"
+      }
+    ],
+    "servers": [
+      {
+        "detour": "proxy",
+        "server": "1.1.1.1",
+        "tag": "dns-remote",
+        "type": "https"
+      },
+      {
+        "inet4_range": "198.18.0.0/15",
+        "tag": "dns-fake",
+        "type": "fakeip"
+      }
+    ],
+    "strategy": "ipv4_only"
+  },
+  "experimental": {
+    "cache_file": {
+      "enabled": true,
+      "path": "C:\\ProgramData\\WindBro\\cache.db",
+      "store_fakeip": true
+    }
+  },
+  "inbounds": [
+    {
+      "address": [
+        "172.19.0.1/30",
+        "fdfe:dcba:9876::1/126"
+      ],
+      "auto_route": true,
+      "interface_name": "WindBro",
+      "mtu": 9000,
+      "stack": "mixed",
+      "strict_route": true,
+      "tag": "tun-in",
+      "type": "tun"
+    }
+  ],
+  "log": {
+    "level": "info",
+    "output": "C:\\ProgramData\\WindBro\\engine.log",
+    "timestamp": true
+  },
+  "outbounds": [
+    {
+      "connect_timeout": "8s",
+      "password": "secret",
+      "server": "203.0.113.10",
+      "server_port": 443,
+      "tag": "ws-1",
+      "tls": {
+        "enabled": true,
+        "server_name": "ams-001.windscribe.com"
+      },
+      "type": "http",
+      "username": "user"
+    },
+    {
+      "connect_timeout": "8s",
+      "password": "secret",
+      "server": "203.0.113.10",
+      "server_port": 443,
+      "tag": "ws-2",
+      "tls": {
+        "enabled": true,
+        "server_name": "ams-002.windscribe.com"
+      },
+      "type": "http",
+      "username": "user"
+    },
+    {
+      "interrupt_exist_connections": true,
+      "interval": "1m",
+      "outbounds": [
+        "ws-1",
+        "ws-2"
+      ],
+      "tag": "proxy",
+      "tolerance": 150,
+      "type": "urltest",
+      "url": "https://www.gstatic.com/generate_204"
+    },
+    {
+      "tag": "direct",
+      "type": "direct"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": true,
+    "default_domain_resolver": "dns-remote",
+    "final": "proxy",
+    "find_process": true,
+    "rules": [
+      {
+        "action": "sniff"
+      },
+      {
+        "action": "hijack-dns",
+        "protocol": "dns"
+      },
+      {
+        "action": "hijack-dns",
+        "port": 53
+      },
+      {
+        "action": "route",
+        "outbound": "direct",
+        "process_path": [
+          "C:\\Program Files\\WindBro\\WindBro.exe",
+          "C:\\Program Files\\WindBro\\engine\\sing-box.exe"
+        ]
+      },
+      {
+        "action": "route",
+        "ip_is_private": true,
+        "outbound": "direct"
+      },
+      {
+        "action": "reject",
+        "network": "udp"
+      }
+    ]
+  }
+}

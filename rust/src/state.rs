@@ -53,9 +53,10 @@ impl ConnectionState {
             (Self::Disconnected | Self::Failed { .. }, ConnectionEvent::ConnectRequested) => {
                 Self::Connecting
             }
-            (Self::Connecting | Self::Reconnecting, ConnectionEvent::ProbeSucceeded { public_ip }) => {
-                Self::Connected { public_ip }
-            }
+            (
+                Self::Connecting | Self::Reconnecting,
+                ConnectionEvent::ProbeSucceeded { public_ip },
+            ) => Self::Connected { public_ip },
             (Self::Connected { .. }, ConnectionEvent::EngineDied) => Self::Reconnecting,
             (_, ConnectionEvent::DisconnectRequested) => Self::Disconnected,
             (Self::Connecting | Self::Reconnecting, ConnectionEvent::Failed(message)) => {
@@ -67,13 +68,13 @@ impl ConnectionState {
 
     /// Whether the tunnel is believed to be carrying traffic.
     #[must_use]
-    pub fn is_connected(&self) -> bool {
+    pub const fn is_connected(&self) -> bool {
         matches!(self, Self::Connected { .. })
     }
 
     /// Whether a connect/disconnect action is in flight.
     #[must_use]
-    pub fn is_busy(&self) -> bool {
+    pub const fn is_busy(&self) -> bool {
         matches!(self, Self::Connecting | Self::Reconnecting)
     }
 }
@@ -98,8 +99,8 @@ mod tests {
 
     #[test]
     fn engine_death_reconnects_and_disconnect_always_wins() {
-        let s = ConnectionState::Connected { public_ip: None }
-            .transition(ConnectionEvent::EngineDied);
+        let s =
+            ConnectionState::Connected { public_ip: None }.transition(ConnectionEvent::EngineDied);
         assert_eq!(s, ConnectionState::Reconnecting);
         let s = s.transition(ConnectionEvent::DisconnectRequested);
         assert_eq!(s, ConnectionState::Disconnected);
@@ -108,7 +109,12 @@ mod tests {
     #[test]
     fn failure_only_from_busy_states() {
         let s = ConnectionState::Connecting.transition(ConnectionEvent::Failed("boom".into()));
-        assert_eq!(s, ConnectionState::Failed { message: "boom".into() });
+        assert_eq!(
+            s,
+            ConnectionState::Failed {
+                message: "boom".into()
+            }
+        );
         let s = ConnectionState::Connected { public_ip: None }
             .transition(ConnectionEvent::Failed("boom".into()));
         assert!(s.is_connected());

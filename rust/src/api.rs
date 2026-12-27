@@ -16,8 +16,8 @@ use crate::validation::{
     validate_token,
 };
 use base64::Engine as _;
-use md5::{Digest as _, Md5};
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use sha2::Sha256;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
@@ -31,10 +31,8 @@ const MAX_TUNNEL_HOSTS: usize = 4;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn client_auth_hash(time: u64) -> String {
-    let mut hasher = Md5::new();
-    hasher.update(CLIENT_AUTH_SALT.as_bytes());
-    hasher.update(time.to_string().as_bytes());
-    hex::encode(hasher.finalize())
+    let digest = md5::compute(format!("{CLIENT_AUTH_SALT}{time}"));
+    hex::encode(digest.0)
 }
 
 fn secure_token_signature(token: &str) -> String {
@@ -70,7 +68,7 @@ fn as_i64(value: Option<&Value>) -> Option<i64> {
     }
 }
 
-fn as_str<'a>(value: Option<&'a Value>) -> Option<&'a str> {
+fn as_str(value: Option<&Value>) -> Option<&str> {
     value.and_then(Value::as_str)
 }
 
@@ -98,9 +96,7 @@ pub fn parse_auth_token(data: &Value) -> Result<AuthToken> {
         _ => None,
     };
     let token = match obj.get("token") {
-        Some(Value::String(s)) if !s.is_empty() => {
-            Some(validate_token(s, "secure token", 512)?)
-        }
+        Some(Value::String(s)) if !s.is_empty() => Some(validate_token(s, "secure token", 512)?),
         Some(Value::Number(n)) => Some(n.to_string()),
         _ => None,
     };
@@ -165,7 +161,9 @@ pub fn parse_credentials(data: &Value) -> Result<ProxyCreds> {
         let text = String::from_utf8(bytes)
             .map_err(|_| Error::InvalidResponse("credential is not UTF-8".into()))?;
         if text.is_empty() || text.len() > 256 || text.chars().any(char::is_control) {
-            return Err(Error::InvalidResponse("credential has an invalid shape".into()));
+            return Err(Error::InvalidResponse(
+                "credential has an invalid shape".into(),
+            ));
         }
         Ok(text)
     };
@@ -196,7 +194,9 @@ pub fn parse_server_list(data: &Value) -> Result<Vec<DataCenter>> {
             return Err(Error::InvalidResponse("too many server groups".into()));
         }
         for group in groups {
-            let Some(group) = group.as_object() else { continue };
+            let Some(group) = group.as_object() else {
+                continue;
+            };
             let mut hosts: Vec<ProxyHost> = Vec::new();
             if let Some(raw_hosts) = group.get("hosts").and_then(Value::as_array) {
                 if raw_hosts.len() > 64 {
@@ -219,7 +219,11 @@ pub fn parse_server_list(data: &Value) -> Result<Vec<DataCenter>> {
             if hosts.is_empty() {
                 continue;
             }
-            hosts.sort_by(|a, b| b.weight.cmp(&a.weight).then_with(|| a.hostname.cmp(&b.hostname)));
+            hosts.sort_by(|a, b| {
+                b.weight
+                    .cmp(&a.weight)
+                    .then_with(|| a.hostname.cmp(&b.hostname))
+            });
             hosts.dedup_by(|a, b| a.hostname == b.hostname);
             hosts.truncate(MAX_TUNNEL_HOSTS);
             out.push(DataCenter {
@@ -260,9 +264,17 @@ pub struct WindscribeApi {
 }
 
 impl WindscribeApi {
+    fn install_crypto_provider() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let _ = rustls::crypto::ring::default_provider().install_default();
+        });
+    }
+
     /// Creates a client with TLS verification, no redirects, no system
     /// proxy and strict timeouts.
     pub fn new() -> Result<Self> {
+        Self::install_crypto_provider();
         let client = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .timeout(REQUEST_TIMEOUT)
@@ -280,7 +292,8 @@ impl WindscribeApi {
 
     /// Creates a client pointed at a local mock server. Test use only.
     #[doc(hidden)]
-    pub fn with_base_override(base: String) -> Result<Self> {
+    pub fn with_base_override(base: &str) -> Result<Self> {
+        Self::install_crypto_provider();
         let client = reqwest::Client::builder()
             .user_agent(USER_AGENT)
             .timeout(REQUEST_TIMEOUT)
@@ -406,7 +419,13 @@ impl WindscribeApi {
         let path = signed_path("AuthToken/login", now_seconds(), false);
         let body = json!({ "username": username, "password": password });
         let data = self
-            .call(Endpoint::Api, reqwest::Method::POST, &path, Some(&body), None)
+            .call(
+                Endpoint::Api,
+                reqwest::Method::POST,
+                &path,
+                Some(&body),
+                None,
+            )
             .await?;
         parse_auth_token(&data)
     }
@@ -450,7 +469,13 @@ impl WindscribeApi {
         }
         let path = signed_path("Session", now_seconds(), false);
         let data = self
-            .call(Endpoint::Api, reqwest::Method::POST, &path, Some(&body), None)
+            .call(
+                Endpoint::Api,
+                reqwest::Method::POST,
+                &path,
+                Some(&body),
+                None,
+            )
             .await?;
         parse_session(&data, "")
     }
@@ -459,7 +484,13 @@ impl WindscribeApi {
     pub async fn get_session(&self, auth_hash: &str) -> Result<SessionInfo> {
         let path = signed_path("Session", now_seconds(), true);
         let data = self
-            .call(Endpoint::Api, reqwest::Method::GET, &path, None, Some(auth_hash))
+            .call(
+                Endpoint::Api,
+                reqwest::Method::GET,
+                &path,
+                None,
+                Some(auth_hash),
+            )
             .await?;
         parse_session(&data, auth_hash)
     }
@@ -484,17 +515,22 @@ impl WindscribeApi {
     pub async fn get_credentials(&self, auth_hash: &str) -> Result<ProxyCreds> {
         let path = signed_path("ServerCredentials", now_seconds(), true);
         let data = self
-            .call(Endpoint::Api, reqwest::Method::GET, &path, None, Some(auth_hash))
+            .call(
+                Endpoint::Api,
+                reqwest::Method::GET,
+                &path,
+                None,
+                Some(auth_hash),
+            )
             .await?;
         parse_credentials(&data)
     }
 
     /// Fetches and validates the server list.
     pub async fn get_server_list(&self, session: &SessionInfo) -> Result<Vec<DataCenter>> {
-        let loc_hash = session
-            .loc_hash
-            .as_deref()
-            .ok_or_else(|| Error::InvalidResponse("session has no loc_hash; sign in again".into()))?;
+        let loc_hash = session.loc_hash.as_deref().ok_or_else(|| {
+            Error::InvalidResponse("session has no loc_hash; sign in again".into())
+        })?;
         let mut path = format!(
             "serverlist/chrome/{}/{}",
             i32::from(session.is_premium),

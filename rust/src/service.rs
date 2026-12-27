@@ -62,11 +62,7 @@ impl Service {
     }
 
     /// First login step.
-    pub async fn request_auth_token(
-        &self,
-        username: &str,
-        password: &str,
-    ) -> Result<AuthToken> {
+    pub async fn request_auth_token(&self, username: &str, password: &str) -> Result<AuthToken> {
         self.api.request_auth_token(username, password).await
     }
 
@@ -131,7 +127,7 @@ impl Service {
         best
     }
 
-    fn helper_request(&self, request: HelperRequest) -> Result<HelperStatus> {
+    fn helper_request(&self, request: &HelperRequest) -> Result<HelperStatus> {
         let mut guard = match self.helper.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -142,7 +138,7 @@ impl Service {
         let client = guard
             .as_ref()
             .ok_or_else(|| Error::Helper("helper client missing".into()))?;
-        match client.request(&request)? {
+        match client.request(request)? {
             HelperResponse::Ok { status } => Ok(status),
             HelperResponse::Error { message } => Err(Error::Helper(message)),
         }
@@ -164,7 +160,7 @@ impl Service {
             label,
         };
         let service = self.clone();
-        let status = tokio::task::spawn_blocking(move || service.helper_request(request))
+        let status = tokio::task::spawn_blocking(move || service.helper_request(&request))
             .await
             .map_err(|e| Error::Helper(format!("helper task failed: {e}")))??;
         let _ = self.update_settings(|settings| {
@@ -179,7 +175,7 @@ impl Service {
     /// Disconnects the tunnel.
     pub async fn disconnect(&self) -> Result<HelperStatus> {
         let service = self.clone();
-        tokio::task::spawn_blocking(move || service.helper_request(HelperRequest::Disconnect))
+        tokio::task::spawn_blocking(move || service.helper_request(&HelperRequest::Disconnect))
             .await
             .map_err(|e| Error::Helper(format!("helper task failed: {e}")))?
     }
@@ -194,7 +190,7 @@ impl Service {
             return None;
         }
         let service = self.clone();
-        tokio::task::spawn_blocking(move || service.helper_request(HelperRequest::Status))
+        tokio::task::spawn_blocking(move || service.helper_request(&HelperRequest::Status))
             .await
             .ok()
             .and_then(std::result::Result::ok)
@@ -226,13 +222,12 @@ impl Service {
             lines.push(String::new());
             lines.push("== engine log (tail) ==".into());
             let tail: Vec<&str> = text.lines().rev().take(200).collect();
-            for line in tail.into_iter().rev() {
+            for line in tail.iter().rev() {
                 lines.push(redact_line(line, &[]));
             }
         }
         let path = self.paths.data_dir.join("windbro-diagnostics.txt");
-        std::fs::write(&path, lines.join("\n"))
-            .map_err(|e| Error::io("write diagnostics", e))?;
+        std::fs::write(&path, lines.join("\n")).map_err(|e| Error::io("write diagnostics", e))?;
         Ok(path.to_string_lossy().into_owned())
     }
 }

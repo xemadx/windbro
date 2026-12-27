@@ -22,7 +22,9 @@ fn is_valid_label(label: &str) -> bool {
         && label.len() <= 63
         && !label.starts_with('-')
         && !label.ends_with('-')
-        && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 /// Validates DNS hostname syntax (no scheme, port, path or userinfo).
@@ -71,9 +73,7 @@ pub fn validate_api_domain(domain: &str) -> Result<&'static str> {
 /// Validates a token-like string (session hash, loc hash, alc entry).
 pub fn validate_token(value: &str, field: &str, max_len: usize) -> Result<String> {
     if value.is_empty() || value.len() > max_len {
-        return Err(Error::Validation(format!(
-            "{field} has an invalid length"
-        )));
+        return Err(Error::Validation(format!("{field} has an invalid length")));
     }
     if !value
         .bytes()
@@ -123,16 +123,14 @@ pub mod captcha {
     pub const MAX_IMAGE_BYTES: usize = 512 * 1024;
 
     /// Validates a captcha solution and drag trail.
-    pub fn validate_solution(
-        solution: i64,
-        trail_x: &[i64],
-        trail_y: &[i64],
-    ) -> Result<()> {
+    pub fn validate_solution(solution: i64, trail_x: &[i64], trail_y: &[i64]) -> Result<()> {
         if !(0..=SPACE_WIDTH).contains(&solution) {
             return Err(Error::Validation("captcha solution out of bounds".into()));
         }
         if trail_x.len() != trail_y.len() || trail_x.len() > MAX_TRAIL {
-            return Err(Error::Validation("captcha trail has an invalid length".into()));
+            return Err(Error::Validation(
+                "captcha trail has an invalid length".into(),
+            ));
         }
         if trail_x.iter().any(|x| !(0..=SPACE_WIDTH).contains(x))
             || trail_y.iter().any(|y| !(-50..=400).contains(y))
@@ -146,7 +144,9 @@ pub mod captcha {
     pub fn validate_image_b64(value: &str) -> Result<()> {
         use base64::Engine as _;
         if value.is_empty() || value.len() > MAX_IMAGE_B64 {
-            return Err(Error::Validation("captcha image has an invalid size".into()));
+            return Err(Error::Validation(
+                "captcha image has an invalid size".into(),
+            ));
         }
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(value)

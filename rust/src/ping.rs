@@ -11,21 +11,27 @@ use tokio_rustls::TlsConnector;
 const PING_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PARALLEL: usize = 24;
 
-fn tls_connector() -> Option<TlsConnector> {
+fn tls_connector() -> TlsConnector {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    let config = rustls::ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
-    Some(TlsConnector::from(Arc::new(config)))
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let config = match rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+    {
+        Ok(builder) => builder.with_root_certificates(roots).with_no_client_auth(),
+        Err(_) => rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    };
+    TlsConnector::from(Arc::new(config))
 }
 
 /// Measures one verified TLS handshake. Returns milliseconds, or `None` when
 /// the host is unreachable or its certificate does not verify.
 pub async fn ping_host(hostname: &str) -> Option<u32> {
     let hostname = validate_proxy_hostname(hostname).ok()?;
-    let connector = tls_connector()?;
+    let connector = tls_connector();
     let server_name = ServerName::try_from(hostname.clone()).ok()?;
     let started = Instant::now();
     let stream = tokio::time::timeout(PING_TIMEOUT, TcpStream::connect((hostname.as_str(), 443)))

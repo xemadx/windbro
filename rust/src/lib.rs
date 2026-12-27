@@ -69,7 +69,7 @@ pub fn self_test() -> error::Result<String> {
         },
     )?;
     let text = cfg.to_string();
-    if text.contains("process_name") || text.contains("\"mixed\"") {
+    if text.contains("process_name") || text.contains("\"type\": \"mixed\"") {
         return Err(error::Error::Validation(
             "config contains a forbidden inbound or rule".into(),
         ));

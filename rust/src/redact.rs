@@ -43,7 +43,14 @@ pub fn redact_patterns(text: &str) -> String {
             let mut j = i + marker_len;
             while j < text.len() {
                 let c = text.as_bytes()[j];
-                if c == b'"' || c == b'\'' || c == b' ' || c == b'\n' || c == b'\r' || c == b'&' || c == b',' {
+                if c == b'"'
+                    || c == b'\''
+                    || c == b' '
+                    || c == b'\n'
+                    || c == b'\r'
+                    || c == b'&'
+                    || c == b','
+                {
                     break;
                 }
                 j += 1;
@@ -79,6 +86,9 @@ mod tests {
 
     #[test]
     fn ordinary_text_is_unchanged() {
-        assert_eq!(redact_line("connected to Amsterdam", &[]), "connected to Amsterdam");
+        assert_eq!(
+            redact_line("connected to Amsterdam", &[]),
+            "connected to Amsterdam"
+        );
     }
 }

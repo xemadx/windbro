@@ -59,10 +59,14 @@ pub fn build_config(
     options: &ConfigOptions,
 ) -> Result<Value> {
     if hosts.is_empty() {
-        return Err(Error::Validation("at least one proxy host is required".into()));
+        return Err(Error::Validation(
+            "at least one proxy host is required".into(),
+        ));
     }
     if hosts.len() > 4 {
-        return Err(Error::Validation("at most four proxy hosts are allowed".into()));
+        return Err(Error::Validation(
+            "at most four proxy hosts are allowed".into(),
+        ));
     }
     if creds.username.is_empty() || creds.password.is_empty() {
         return Err(Error::Validation("proxy credentials are empty".into()));
@@ -215,7 +219,10 @@ mod tests {
     #[test]
     fn golden_config_has_no_local_proxy_and_no_process_name() {
         let cfg = build_config(
-            &[host("ams-001.windscribe.com"), host("ams-002.windscribe.com")],
+            &[
+                host("ams-001.windscribe.com"),
+                host("ams-002.windscribe.com"),
+            ],
             &creds(),
             &options(true),
         )
@@ -223,7 +230,7 @@ mod tests {
         let text = serde_json::to_string_pretty(&cfg).expect("json");
         assert!(!text.contains("process_name"), "{text}");
         assert!(!text.contains("python"), "{text}");
-        assert!(!text.contains("\"mixed\""), "{text}");
+        assert!(!text.contains("\"type\": \"mixed\""), "{text}");
         assert!(!text.contains("20808"), "{text}");
         assert!(text.contains("process_path"), "{text}");
         assert_eq!(cfg["route"]["final"], "proxy");

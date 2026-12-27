@@ -1,9 +1,7 @@
 //! WindBro entry point: GUI, elevated helper mode, and CLI self-test.
 
-#![cfg_attr(
-    all(windows, not(debug_assertions)),
-    windows_subsystem = "windows"
-)]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+#![allow(clippy::print_stdout, clippy::print_stderr)]
 
 use std::process::ExitCode;
 
@@ -44,10 +42,8 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         _ => {
-            match windbro::platform::acquire_single_instance() {
-                Ok(true) => {}
-                Ok(false) => return ExitCode::SUCCESS,
-                Err(_) => {}
+            if let Ok(false) = windbro::platform::acquire_single_instance() {
+                return ExitCode::SUCCESS;
             }
             #[cfg(feature = "gui")]
             windbro::ui::launch();

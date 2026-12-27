@@ -18,7 +18,7 @@ impl Language {
 
     /// Stored language code.
     #[must_use]
-    pub fn code(self) -> &'static str {
+    pub const fn code(self) -> &'static str {
         match self {
             Self::Fa => "fa",
             Self::En => "en",
@@ -27,7 +27,7 @@ impl Language {
 
     /// Text direction for the root element.
     #[must_use]
-    pub fn dir(self) -> &'static str {
+    pub const fn dir(self) -> &'static str {
         match self {
             Self::Fa => "rtl",
             Self::En => "ltr",
@@ -36,7 +36,7 @@ impl Language {
 
     /// Picks a string.
     #[must_use]
-    pub fn pick(self, fa: &'static str, en: &'static str) -> &'static str {
+    pub const fn pick(self, fa: &'static str, en: &'static str) -> &'static str {
         match self {
             Self::Fa => fa,
             Self::En => en,
