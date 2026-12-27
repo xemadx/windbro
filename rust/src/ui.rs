@@ -340,7 +340,7 @@ fn login_view(
     let captcha_state = captcha();
 
     let submit = {
-        let service = service.clone();
+        let service = service;
         move |_| {
             let Some(service) = service.clone() else {
                 error.set(Some("service unavailable".into()));
@@ -979,7 +979,7 @@ fn main_view(
                         r#type: "checkbox",
                         checked: allow_lan(),
                         onchange: {
-                            let service = service.clone();
+                            let service = service;
                             move |evt: Event<FormData>| {
                                 let value = evt.checked();
                                 allow_lan.set(value);

@@ -275,7 +275,7 @@ pub fn is_elevated() -> bool {
         GetTokenInformation(
             token.0,
             TokenElevation,
-            (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+            (&raw mut elevation).cast(),
             u32::try_from(size_of::<TOKEN_ELEVATION>()).unwrap_or(0),
             &mut returned,
         )
@@ -328,7 +328,7 @@ impl JobGuard {
             SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
-                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                (&raw const info).cast(),
                 u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>()).unwrap_or(0),
             )
         };
