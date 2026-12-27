@@ -56,15 +56,15 @@ fn app_icon() -> Option<dioxus::desktop::tao::window::Icon> {
     for y in 0..SIZE {
         for x in 0..SIZE {
             let t = (x + y) as f32 / (2 * SIZE) as f32;
-            let r = (79.0 + (34.0 - 79.0) * t) as u8;
-            let g = (124.0 + (211.0 - 124.0) * t) as u8;
-            let b = (255.0 + (238.0 - 255.0) * t) as u8;
+            let r = (34.0 - 79.0).mul_add(t, 79.0) as u8;
+            let g = (211.0 - 124.0).mul_add(t, 124.0) as u8;
+            let b = (238.0 - 255.0).mul_add(t, 255.0) as u8;
             // Rounded corners.
             let corner = 14.0_f32;
             let dx = (x as f32).min(SIZE as f32 - 1.0 - x as f32);
             let dy = (y as f32).min(SIZE as f32 - 1.0 - y as f32);
             let alpha = if dx < corner && dy < corner {
-                let dist = ((corner - dx).powi(2) + (corner - dy).powi(2)).sqrt();
+                let dist = (corner - dx).hypot(corner - dy);
                 if dist > corner { 0 } else { 255 }
             } else {
                 255
@@ -91,7 +91,8 @@ fn image_data_uri(b64: &str) -> String {
     format!("data:{mime};base64,{b64}")
 }
 
-fn ping_class(ping: Option<Option<u32>>) -> &'static str {
+#[allow(clippy::option_option)]
+const fn ping_class(ping: Option<Option<u32>>) -> &'static str {
     match ping {
         Some(Some(ms)) if ms < 150 => "ping good",
         Some(Some(ms)) if ms < 350 => "ping mid",
@@ -103,43 +104,43 @@ fn ping_class(ping: Option<Option<u32>>) -> &'static str {
 #[component]
 fn App() -> Element {
     let service = use_hook(|| Service::new().ok());
-    let mut screen = use_signal(|| Screen::Loading);
-    let mut language = use_signal(|| {
+    let screen = use_signal(|| Screen::Loading);
+    let language = use_signal(|| {
         service.as_ref().map_or(Language::Fa, |s| {
             Language::from_code(&s.settings().language)
         })
     });
-    let mut error = use_signal(|| Option::<String>::None);
-    let mut notice = use_signal(|| Option::<String>::None);
-    let mut busy = use_signal(|| false);
-    let mut log_lines = use_signal(Vec::<String>::new);
-    let mut show_log = use_signal(|| false);
+    let error = use_signal(|| Option::<String>::None);
+    let notice = use_signal(|| Option::<String>::None);
+    let busy = use_signal(|| false);
+    let log_lines = use_signal(Vec::<String>::new);
+    let show_log = use_signal(|| false);
 
     // Login state.
-    let mut username = use_signal(String::new);
-    let mut password = use_signal(String::new);
-    let mut two_factor = use_signal(String::new);
-    let mut secure_token = use_signal(|| Option::<String>::None);
-    let mut captcha = use_signal(|| Option::<Captcha>::None);
-    let mut captcha_x = use_signal(|| 0_i64);
-    let mut captcha_dragging = use_signal(|| false);
-    let mut captcha_trail = use_signal(Vec::<(i64, i64)>::new);
+    let username = use_signal(String::new);
+    let password = use_signal(String::new);
+    let two_factor = use_signal(String::new);
+    let secure_token = use_signal(|| Option::<String>::None);
+    let captcha = use_signal(|| Option::<Captcha>::None);
+    let captcha_x = use_signal(|| 0_i64);
+    let captcha_dragging = use_signal(|| false);
+    let captcha_trail = use_signal(Vec::<(i64, i64)>::new);
 
     // Main state.
-    let mut session = use_signal(|| Option::<SessionInfo>::None);
-    let mut servers = use_signal(Vec::<DataCenter>::new);
-    let mut pings = use_signal(HashMap::<i64, Option<u32>>::new);
-    let mut pinging = use_signal(|| false);
-    let mut search = use_signal(String::new);
-    let mut selected_id = use_signal(|| Option::<i64>::None);
-    let mut status = use_signal(|| Option::<HelperStatus>::None);
-    let mut favorites = use_signal(|| {
+    let session = use_signal(|| Option::<SessionInfo>::None);
+    let servers = use_signal(Vec::<DataCenter>::new);
+    let pings = use_signal(HashMap::<i64, Option<u32>>::new);
+    let pinging = use_signal(|| false);
+    let search = use_signal(String::new);
+    let selected_id = use_signal(|| Option::<i64>::None);
+    let status = use_signal(|| Option::<HelperStatus>::None);
+    let favorites = use_signal(|| {
         service
             .as_ref()
             .map_or_else(Vec::new, |s| s.settings().favorites)
     });
-    let mut allow_lan = use_signal(|| service.as_ref().is_some_and(|s| s.settings().allow_lan));
-    let mut kill_switch = use_signal(|| service.as_ref().is_some_and(|s| s.settings().kill_switch));
+    let allow_lan = use_signal(|| service.as_ref().is_some_and(|s| s.settings().allow_lan));
+    let kill_switch = use_signal(|| service.as_ref().is_some_and(|s| s.settings().kill_switch));
 
     let lang = language();
     let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
@@ -165,7 +166,6 @@ fn App() -> Element {
         });
     }
     {
-        let window = window.clone();
         use_tray_icon_event_handler(move |event| {
             if matches!(
                 event,
@@ -291,12 +291,12 @@ fn App() -> Element {
                     }
                 },
                 Screen::Login => login_view(
-                    service.clone(), lang, busy, error, notice, screen, session, servers,
+                    service, lang, busy, error, notice, screen, session, servers,
                     selected_id, username, password, two_factor, secure_token, captcha,
                     captcha_x, captcha_dragging, captcha_trail, push_log,
                 ),
                 Screen::Main => main_view(
-                    service.clone(), lang, busy, error, notice, screen, session, servers,
+                    service, lang, busy, error, notice, screen, session, servers,
                     pings, pinging, search, selected_id, status, favorites, allow_lan,
                     kill_switch, log_lines, show_log, push_log,
                 ),
@@ -315,7 +315,7 @@ fn App() -> Element {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 fn login_view(
     service: Option<Service>,
     lang: Language,
@@ -342,7 +342,7 @@ fn login_view(
     let submit = {
         let service = service.clone();
         move |_| {
-            let Some(service) = service.clone() else {
+            let Some(service) = service else {
                 error.set(Some("service unavailable".into()));
                 return;
             };
@@ -546,7 +546,7 @@ fn login_view(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
 fn main_view(
     service: Option<Service>,
     lang: Language,
@@ -601,7 +601,7 @@ fn main_view(
             )
             .to_owned(),
         ),
-        ConnectionState::Connected { .. } => (t("متصل است", "Connected"), status_label.clone()),
+        ConnectionState::Connected { .. } => (t("متصل است", "Connected"), status_label),
         ConnectionState::Reconnecting => (
             t("در حال اتصال دوباره…", "Reconnecting…"),
             t(

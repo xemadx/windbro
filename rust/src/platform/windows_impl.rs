@@ -5,7 +5,7 @@
 //! Every `unsafe` block is a direct Win32 call with checked return values;
 //! handles are owned by guards that close them on drop.
 
-#![allow(unsafe_code)]
+#![allow(unsafe_code, clippy::borrow_as_ptr, clippy::cast_ptr_alignment)]
 
 use super::{Error, Result};
 use crate::helper::Helper;
@@ -372,7 +372,7 @@ fn display_data(name: &mut Vec<u16>) -> FWPM_DISPLAY_DATA0 {
     }
 }
 
-fn weight_value(weight: u8) -> FWP_VALUE0 {
+const fn weight_value(weight: u8) -> FWP_VALUE0 {
     let mut value: FWP_VALUE0 = unsafe { std::mem::zeroed() };
     value.r#type = FWP_UINT8;
     value.Anonymous.uint8 = weight;
@@ -413,7 +413,7 @@ fn add_filter(
     Ok(())
 }
 
-fn app_id_condition(app_id: *mut FWP_BYTE_BLOB) -> FWPM_FILTER_CONDITION0 {
+const fn app_id_condition(app_id: *mut FWP_BYTE_BLOB) -> FWPM_FILTER_CONDITION0 {
     let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
     value.r#type = FWP_BYTE_BLOB_TYPE;
     value.Anonymous.byteBlob = app_id;
@@ -424,7 +424,7 @@ fn app_id_condition(app_id: *mut FWP_BYTE_BLOB) -> FWPM_FILTER_CONDITION0 {
     }
 }
 
-fn remote_v4_condition(mask: &mut FWP_V4_ADDR_AND_MASK) -> FWPM_FILTER_CONDITION0 {
+const fn remote_v4_condition(mask: &mut FWP_V4_ADDR_AND_MASK) -> FWPM_FILTER_CONDITION0 {
     let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
     value.r#type = FWP_V4_ADDR_MASK;
     value.Anonymous.v4AddrMask = mask;
@@ -457,7 +457,7 @@ impl AppId {
 impl Drop for AppId {
     fn drop(&mut self) {
         // SAFETY: app id was allocated by FwpmGetAppIdFromFileName0.
-        unsafe { FwpmFreeMemory0((&mut self.0).cast()) };
+        unsafe { FwpmFreeMemory0((&raw mut self.0).cast()) };
     }
 }
 
@@ -856,7 +856,7 @@ pub fn launch_helper() -> Result<HelperClient> {
         lpFile: file.as_ptr(),
         lpParameters: params.as_ptr(),
         lpDirectory: ptr::null(),
-        nShow: i32::try_from(SW_HIDE).unwrap_or(0),
+        nShow: SW_HIDE,
         hInstApp: ptr::null_mut(),
         lpIDList: ptr::null_mut(),
         lpClass: ptr::null(),

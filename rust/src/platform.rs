@@ -28,8 +28,7 @@ pub fn protected_data_dir() -> Result<PathBuf> {
     #[cfg(windows)]
     {
         let program_data = std::env::var_os("ProgramData")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+            .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
         Ok(program_data.join("WindBro"))
     }
     #[cfg(not(windows))]
@@ -80,8 +79,7 @@ pub fn flush_dns() {
     #[cfg(windows)]
     {
         let system_root = std::env::var_os("SystemRoot")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
         let ipconfig = system_root.join("System32").join("ipconfig.exe");
         let mut command = Command::new(ipconfig);
         command.arg("/flushdns");
