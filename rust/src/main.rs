@@ -1,11 +1,19 @@
 //! WindBro entry point: GUI, elevated helper mode, and CLI self-test.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-#![allow(clippy::print_stdout, clippy::print_stderr)]
+#![allow(clippy::print_stdout, clippy::print_stderr, unsafe_code)]
 
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Release builds use the Windows subsystem (no console window for the
+    // GUI); attach to the parent console so CLI modes still print.
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // SAFETY: attaching to the parent process console, if any.
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--version" | "-V") => {

@@ -107,6 +107,10 @@ jobs:
           Copy-Item target/release/WindBro.exe $stage/
           Copy-Item engine/* "$stage/engine/"
           Copy-Item README.md, THIRD-PARTY-NOTICES.md, CHANGELOG.md $stage/
+          Get-ChildItem "$stage/engine" | ForEach-Object {
+            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            Write-Host "engine $($_.Name) $($_.Length) $hash"
+          }
           & "$stage/WindBro.exe" --version
           & "$stage/WindBro.exe" --self-test
           if ($LASTEXITCODE -ne 0) { throw "self-test failed" }
