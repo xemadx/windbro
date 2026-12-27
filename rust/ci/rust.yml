@@ -111,9 +111,14 @@ jobs:
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             Write-Host "engine $($_.Name) $($_.Length) $hash"
           }
-          & "$stage/WindBro.exe" --version
-          & "$stage/WindBro.exe" --self-test
-          if ($LASTEXITCODE -ne 0) { throw "self-test failed" }
+          foreach ($cliArg in @("--version", "--self-test")) {
+            $outFile = Join-Path $env:RUNNER_TEMP "windbro-cli.txt"
+            $proc = Start-Process "$stage/WindBro.exe" -ArgumentList $cliArg -Wait -PassThru `
+              -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err"
+            Get-Content $outFile -ErrorAction SilentlyContinue
+            Get-Content "$outFile.err" -ErrorAction SilentlyContinue
+            if ($proc.ExitCode -ne 0) { throw "WindBro $cliArg exited $($proc.ExitCode)" }
+          }
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/WindBro-2.0.0-beta.1-portable-x64.zip" -Force
 
       - name: Install NSIS (pinned)
@@ -138,8 +143,12 @@ jobs:
           foreach ($file in @("WindBro.exe", "engine\sing-box.exe", "engine\libcronet.dll", "engine\wintun.dll", "uninstall.exe")) {
             if (-not (Test-Path (Join-Path $installDir $file))) { throw "installed file missing: $file" }
           }
-          & (Join-Path $installDir "WindBro.exe") --self-test
-          if ($LASTEXITCODE -ne 0) { throw "installed self-test failed" }
+          $outFile = Join-Path $env:RUNNER_TEMP "windbro-installed.txt"
+          $proc = Start-Process (Join-Path $installDir "WindBro.exe") -ArgumentList "--self-test" `
+            -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err"
+          Get-Content $outFile -ErrorAction SilentlyContinue
+          Get-Content "$outFile.err" -ErrorAction SilentlyContinue
+          if ($proc.ExitCode -ne 0) { throw "installed self-test exited $($proc.ExitCode)" }
           $uninstaller = Join-Path $installDir "uninstall.exe"
           $proc = Start-Process $uninstaller -ArgumentList "/S", "_?=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "uninstaller exited $($proc.ExitCode)" }
