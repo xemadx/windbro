@@ -119,6 +119,8 @@ jobs:
             Get-Content "$outFile.err" -ErrorAction SilentlyContinue
             if ($proc.ExitCode -ne 0) { throw "WindBro $cliArg exited $($proc.ExitCode)" }
           }
+          $exe = Get-Item "$stage/WindBro.exe"
+          Write-Host "WindBro.exe size: $($exe.Length) bytes"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/WindBro-2.0.0-beta.1-portable-x64.zip" -Force
 
       - name: Install NSIS (pinned)
@@ -155,6 +157,27 @@ jobs:
           if (Test-Path (Join-Path $installDir "WindBro.exe")) { throw "uninstall left WindBro.exe behind" }
           Write-Host "smoke test ok"
 
+      - name: GUI screenshot smoke (best effort)
+        continue-on-error: true
+        run: |
+          $proc = Start-Process "dist/WindBro/WindBro.exe" -PassThru
+          Start-Sleep -Seconds 10
+          $alive = -not $proc.HasExited
+          Write-Host "GUI alive after 10s: $alive"
+          if ($alive) {
+            Write-Host "GUI working set MB: $([math]::Round($proc.WorkingSet64 / 1MB, 1))"
+            Add-Type -AssemblyName System.Windows.Forms
+            Add-Type -AssemblyName System.Drawing
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $bitmap = New-Object System.Drawing.Bitmap $bounds.Width, $bounds.Height
+            $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+            $graphics.CopyFromScreen($bounds.Location, [System.Drawing.Point]::Empty, $bounds.Size)
+            $bitmap.Save("$PWD/dist/gui-screenshot.png")
+            $graphics.Dispose(); $bitmap.Dispose()
+            Stop-Process -Id $proc.Id -Force
+          }
+          if (-not $alive) { throw "GUI exited during smoke" }
+
       - name: Checksums
         run: |
           $lines = Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
@@ -171,6 +194,7 @@ jobs:
             rust/dist/WindBro-2.0.0-beta.1-setup-x64.exe
             rust/dist/WindBro-2.0.0-beta.1-portable-x64.zip
             rust/dist/SHA256SUMS
+            rust/dist/gui-screenshot.png
           if-no-files-found: error
 
   release:
