@@ -1,0 +1,93 @@
+[package]
+name = "windbro"
+version = "2.0.0-beta.1"
+edition = "2024"
+rust-version = "1.85"
+license = "GPL-3.0-or-later"
+description = "Unofficial Windscribe HTTPS-proxy client for Windows, written in Rust"
+homepage = "https://github.com/xemadx/windbro"
+repository = "https://github.com/xemadx/windbro"
+
+[lib]
+name = "windbro"
+path = "src/lib.rs"
+
+[[bin]]
+name = "WindBro"
+path = "src/main.rs"
+
+[features]
+default = ["gui"]
+gui = ["dep:dioxus"]
+
+[dependencies]
+base64 = "=0.23.1"
+directories = "=6.0.0"
+dioxus = { version = "=0.7.3", default-features = false, features = ["desktop", "logger"], optional = true }
+hex = "=0.4.3"
+md5 = "=0.8.1"
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls-webpki-roots", "socks"] }
+rustls = { version = "=0.23.35", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "=1.0.230", features = ["derive"] }
+serde_json = "=1.0.157"
+sha2 = "=0.10.9"
+thiserror = "=2.0.24"
+tokio = { version = "=1.55.1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+tokio-rustls = "=0.26.6"
+webpki-roots = "=0.26.11"
+zeroize = { version = "=1.9.2", features = ["derive", "serde"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.59.0", features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinSock",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+proptest = "=1.12.0"
+tokio = { version = "=1.55.1", features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
+
+[lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+print_stdout = "warn"
+print_stderr = "warn"
+# Dioxus RSX and Windows FFI generate patterns these lints fight with; the
+# remaining pedantic/nursery set stays enabled.
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_precision_loss = "allow"
+future_not_send = "allow"
+significant_drop_tightening = "allow"
