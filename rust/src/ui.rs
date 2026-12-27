@@ -229,6 +229,7 @@ fn App() -> Element {
     }
 
     let push_log = move |line: String| {
+        let mut log_lines = log_lines;
         log_lines.with_mut(|lines| {
             lines.push(line);
             if lines.len() > 200 {
@@ -614,7 +615,7 @@ fn main_view(
         }
     };
 
-    let mut connect_to = {
+    let connect_to = {
         let service = service.clone();
         move |server: DataCenter| {
             let Some(service) = service.clone() else {
