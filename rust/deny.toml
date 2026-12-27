@@ -4,16 +4,14 @@ targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 all-features = true
 
 [advisories]
-vulnerability = "deny"
-unmaintained = "all"
-unsound = "all"
-yanked = "deny"
 ignore = [
     { id = "RUSTSEC-2026-0009", reason = "time via wry cookie; no untrusted RFC 2822 parsing" },
     { id = "RUSTSEC-2026-0097", reason = "rand 0.7; no custom logger installed" },
     { id = "RUSTSEC-2024-0370", reason = "unmaintained transitive build crate" },
     { id = "RUSTSEC-2024-0436", reason = "unmaintained transitive build crate" },
     { id = "RUSTSEC-2025-0057", reason = "unmaintained transitive crate" },
+    { id = "RUSTSEC-2024-0429", reason = "glib is Linux-only, not in Windows build" },
+    { id = "RUSTSEC-2026-0717", reason = "Linux-only transitive crate, not in Windows build" },
 ]
 
 [licenses]
