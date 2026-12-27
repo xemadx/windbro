@@ -142,7 +142,7 @@ fn App() -> Element {
     let mut kill_switch = use_signal(|| service.as_ref().is_some_and(|s| s.settings().kill_switch));
 
     let lang = language();
-    let t = |fa: &'static str, en: &'static str| lang.pick(fa, en);
+    let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
 
     // Tray icon with Show / Quit.
     let window = use_window();
@@ -335,7 +335,7 @@ fn login_view(
     mut captcha_trail: Signal<Vec<(i64, i64)>>,
     push_log: impl Fn(String) + Copy + 'static,
 ) -> Element {
-    let t = |fa: &'static str, en: &'static str| lang.pick(fa, en);
+    let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
     let captcha_state = captcha();
 
     let submit = {
@@ -567,7 +567,7 @@ fn main_view(
     mut show_log: Signal<bool>,
     push_log: impl Fn(String) + Copy + 'static,
 ) -> Element {
-    let t = |fa: &'static str, en: &'static str| lang.pick(fa, en);
+    let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
     let current_status = status();
     let state = current_status
         .as_ref()
@@ -614,7 +614,7 @@ fn main_view(
         }
     };
 
-    let connect_to = {
+    let mut connect_to = {
         let service = service.clone();
         move |server: DataCenter| {
             let Some(service) = service.clone() else {
@@ -647,7 +647,7 @@ fn main_view(
 
     let power_click = {
         let service = service.clone();
-        let connect_to = connect_to.clone();
+        let mut connect_to = connect_to.clone();
         move |_| {
             if connected || state_busy {
                 let Some(service) = service.clone() else {
@@ -697,7 +697,7 @@ fn main_view(
     };
 
     let fastest_click = {
-        let connect_to = connect_to.clone();
+        let mut connect_to = connect_to.clone();
         move |_| {
             let list = servers();
             let ping_map = pings();
@@ -895,7 +895,7 @@ fn main_view(
                         None => "—".to_owned(),
                     };
                     let flag = flag_svg(&server.country_code);
-                    let connect_to_row = connect_to.clone();
+                    let mut connect_to_row = connect_to.clone();
                     let server_for_click = server.clone();
                     let service_for_fav = service.clone();
                     rsx! {
