@@ -48,3 +48,15 @@ pinned sing-box engine, for networks that block normal VPN protocols.
 
 GPL-3.0-or-later. Third-party components keep their own licenses; see
 `THIRD-PARTY-NOTICES.md`.
+
+## خلاصه فارسی
+
+WindBro نسخه Rust (بتا) کلاینت غیررسمی Windscribe برای ویندوز است؛ ترافیک کل
+سیستم از پروکسی HTTPS روی پورت ۴۴۳ با sing-box 1.14.11 رد می‌شود. رابط کاربری
+فارسی راست‌چین با پرچم کشورها، ورود با کپچای کشویی و کد دومرحله‌ای، پینگ و
+سریع‌ترین سرور، کیل‌سوییچ WFP و ذخیره نشست با DPAPI دارد. رمز عبور هرگز ذخیره
+نمی‌شود. نصب‌کننده امضای کد ندارد و ویندوز ممکن است هشدار SmartScreen نشان دهد.
+
+اندازه‌های اندازه‌گیری‌شده در CI (ویندوز): نصب‌کننده حدود ۲۵ مگابایت، نسخه
+قابل‌حمل حدود ۳۵ مگابایت (بیشتر حجم، خود sing-box است). جزئیات و محدودیت‌ها
+در `docs/SECURITY.md`.

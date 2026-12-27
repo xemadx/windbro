@@ -174,6 +174,19 @@ impl Service {
 
     /// Disconnects the tunnel.
     pub async fn disconnect(&self) -> Result<HelperStatus> {
+        // Never launch (and UAC-prompt for) a helper just to disconnect.
+        let has_helper = match self.helper.lock() {
+            Ok(guard) => guard.is_some(),
+            Err(poisoned) => poisoned.into_inner().is_some(),
+        };
+        if !has_helper {
+            return Ok(HelperStatus {
+                state: crate::state::ConnectionState::Disconnected,
+                label: None,
+                kill_switch_active: false,
+                restarts: 0,
+            });
+        }
         let service = self.clone();
         tokio::task::spawn_blocking(move || service.helper_request(&HelperRequest::Disconnect))
             .await
