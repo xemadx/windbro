@@ -21,7 +21,6 @@ Name "${APP_NAME} ${APP_VERSION}"
 OutFile "${OUT_FILE}"
 InstallDir "$PROGRAMFILES64\WindBro"
 InstallDirRegKey HKLM "${UNINSTALL_KEY}" "InstallLocation"
-SetRegView 64
 ShowInstDetails show
 ShowUninstDetails show
 
@@ -37,6 +36,7 @@ ShowUninstDetails show
 !insertmacro MUI_LANGUAGE "English"
 
 Function .onInit
+  SetRegView 64
   SetShellVarContext all
   ; WebView2 Evergreen runtime is required by the Dioxus UI. It ships with
   ; Windows 11 and current Windows 10; if it is missing we say so plainly
@@ -52,6 +52,7 @@ Function .onInit
 FunctionEnd
 
 Section "WindBro" SecMain
+  SetRegView 64
   SetShellVarContext all
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\WindBro.exe"
@@ -90,6 +91,7 @@ Section "WindBro" SecMain
 SectionEnd
 
 Section "Uninstall"
+  SetRegView 64
   SetShellVarContext all
   ; Stop the app/helper/engine if they are running.
   nsExec::ExecToLog 'taskkill /F /IM WindBro.exe'
