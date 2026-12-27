@@ -60,7 +60,7 @@ jobs:
 
       - name: Dependency audit
         run: |
-          cargo audit --deny warnings
+          cargo audit --deny warnings --target x86_64-pc-windows-msvc
           cargo deny --locked check
 
       - name: Download and verify sing-box and Wintun

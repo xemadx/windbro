@@ -28,3 +28,12 @@
   from the GitHub release.
 - UDP is rejected while connected; LAN destinations bypass the tunnel only
   when the user enables that option.
+
+## Dependency advisories
+
+CI runs cargo-audit (Windows target) and cargo-deny. rustls is kept on the
+latest patched 0.23.x. A small reviewed ignore list lives in
+`.cargo/audit.toml` / `deny.toml`: `time` (RFC 2822 stack exhaustion via
+wry's cookie code; WindBro never parses untrusted RFC 2822 dates), `rand`
+0.7 (unsound only with a custom logger calling `rand::rng()`; none is
+installed), and unmaintained transitive build crates with no runtime code.

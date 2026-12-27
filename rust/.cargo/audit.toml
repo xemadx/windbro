@@ -1,0 +1,15 @@
+# Reviewed advisory ignores. Each is transitive, unreachable as configured,
+# and documented in docs/SECURITY.md. Remove when upstream bumps land.
+[advisories]
+ignore = [
+    # time: stack exhaustion parsing RFC 2822 dates; pulled by wry's cookie
+    # handling, WindBro never parses untrusted RFC 2822 strings.
+    "RUSTSEC-2026-0009",
+    # rand 0.7: unsound only with a custom logger calling rand::rng();
+    # WindBro installs no custom logger.
+    "RUSTSEC-2026-0097",
+    # Unmaintained transitive proc-macro/build crates (no runtime code).
+    "RUSTSEC-2024-0370",
+    "RUSTSEC-2024-0436",
+    "RUSTSEC-2025-0057",
+]

@@ -5,10 +5,16 @@ all-features = true
 
 [advisories]
 vulnerability = "deny"
-unmaintained = "warn"
-unsound = "deny"
+unmaintained = "all"
+unsound = "all"
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0009", reason = "time via wry cookie; no untrusted RFC 2822 parsing" },
+    { id = "RUSTSEC-2026-0097", reason = "rand 0.7; no custom logger installed" },
+    { id = "RUSTSEC-2024-0370", reason = "unmaintained transitive build crate" },
+    { id = "RUSTSEC-2024-0436", reason = "unmaintained transitive build crate" },
+    { id = "RUSTSEC-2025-0057", reason = "unmaintained transitive crate" },
+]
 
 [licenses]
 version = 2
