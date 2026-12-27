@@ -32,6 +32,7 @@ allow = [
     "OpenSSL",
     "BSL-1.0",
     "GPL-3.0-or-later",
+    "CDLA-Permissive-2.0",
 ]
 exceptions = []
 
