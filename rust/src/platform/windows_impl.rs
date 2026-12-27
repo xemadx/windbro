@@ -726,8 +726,7 @@ fn validate_pipe_client(pipe: HANDLE) -> Result<()> {
         return Err(last_error("read helper pipe client path"));
     }
     let client_path = PathBuf::from(String::from_utf16_lossy(&buffer[..len as usize]));
-    let own_path =
-        std::env::current_exe().map_err(|e| Error::io("locate own executable", e))?;
+    let own_path = std::env::current_exe().map_err(|e| Error::io("locate own executable", e))?;
     let client_canon = client_path.canonicalize().unwrap_or(client_path);
     let own_canon = own_path.canonicalize().unwrap_or(own_path);
     if client_canon != own_canon {
