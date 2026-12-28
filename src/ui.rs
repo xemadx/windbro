@@ -58,6 +58,15 @@ fn app_icon() -> Option<dioxus::desktop::tao::window::Icon> {
     dioxus::desktop::tao::window::Icon::from_rgba(rgba, SIZE, SIZE).ok()
 }
 
+fn tray_icon() -> Option<dioxus::desktop::trayicon::Icon> {
+    dioxus::desktop::trayicon::Icon::from_rgba(
+        include_bytes!("../assets/logo-64.rgba").to_vec(),
+        64,
+        64,
+    )
+    .ok()
+}
+
 #[derive(Clone, PartialEq)]
 enum Screen {
     Loading,
@@ -135,7 +144,7 @@ fn App() -> Element {
         let show = MenuItem::with_id("show", "نمایش Badban", true, None);
         let quit = MenuItem::with_id("quit", "خروج", true, None);
         let _ = menu.append_items(&[&show, &PredefinedMenuItem::separator(), &quit]);
-        let _tray = init_tray_icon(menu, app_icon());
+        let _tray = init_tray_icon(menu, tray_icon());
     });
     {
         let window = window.clone();
