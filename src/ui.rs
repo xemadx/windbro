@@ -139,12 +139,14 @@ fn App() -> Element {
 
     // Tray icon with Show / Quit.
     let window = use_window();
-    use_hook(|| {
+    // Keep the tray guard alive for the whole app lifetime: dropping
+    // it removes the icon/menu, which made right-click Exit vanish.
+    let _tray_guard = use_hook(|| {
         let menu = Menu::new();
         let show = MenuItem::with_id("show", "نمایش Badban", true, None);
         let quit = MenuItem::with_id("quit", "خروج", true, None);
         let _ = menu.append_items(&[&show, &PredefinedMenuItem::separator(), &quit]);
-        let _tray = init_tray_icon(menu, tray_icon());
+        init_tray_icon(menu, tray_icon())
     });
     {
         let window = window.clone();
@@ -502,6 +504,44 @@ fn login_view(
         }
     });
 
+    if let Some(element) = captcha_element {
+        // Captcha is its own step after pressing Sign in — never
+        // squeezed into the login form (which pushed the button
+        // off-screen with no scroll).
+        return rsx! {
+            div { class: "login-wrap",
+                div { class: "card login-card",
+                    h2 { {t("حل کپچا", "Solve the captcha")} }
+                    p {
+                        {t("قطعه را روی جای درست بکش و بعد دکمه‌ی تأیید و ورود را بزن.",
+                           "Drag the piece into place, then press Confirm and sign in.")}
+                    }
+                    {element}
+                    button {
+                        class: "btn",
+                        disabled: busy(),
+                        onclick: submit,
+                        if busy() {
+                            {t("در حال ورود…", "Signing in…")}
+                        } else {
+                            {t("تأیید و ورود", "Confirm and sign in")}
+                        }
+                    }
+                    button {
+                        class: "btn secondary",
+                        disabled: busy(),
+                        onclick: move |_| {
+                            captcha.set(None);
+                            secure_token.set(None);
+                            captcha_trail.set(Vec::new());
+                        },
+                        {t("بازگشت", "Back")}
+                    }
+                }
+            }
+        };
+    }
+
     rsx! {
         div { class: "login-wrap",
             div { class: "card login-card",
@@ -535,9 +575,6 @@ fn login_view(
                         autocomplete: "one-time-code",
                         oninput: move |evt| two_factor.set(evt.value()),
                     }
-                }
-                if let Some(element) = captcha_element {
-                    {element}
                 }
                 button {
                     class: "btn",

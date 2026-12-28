@@ -13,7 +13,7 @@ SetCompressor /SOLID lzma
 !endif
 
 !define APP_NAME "Badban"
-!define APP_VERSION "2.0.0-beta.4"
+!define APP_VERSION "2.0.0-beta.5"
 !define APP_PUBLISHER "WindBro contributors"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\WindBro"
 
@@ -58,6 +58,7 @@ Section "Badban" SecMain
   SetShellVarContext all
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\Badban.exe"
+  File "badban.ico"
   File "${STAGE_DIR}\README.md"
   File "${STAGE_DIR}\THIRD-PARTY-NOTICES.md"
   File "${STAGE_DIR}\CHANGELOG.md"
@@ -78,13 +79,14 @@ Section "Badban" SecMain
 
   Delete "$DESKTOP\Badban.lnk"
   Delete "$DESKTOP\WindBro.lnk"
-  CreateShortcut "$DESKTOP\Badban.lnk" "$INSTDIR\Badban.exe"
+  CreateShortcut "$DESKTOP\Badban.lnk" "$INSTDIR\Badban.exe" "" "$INSTDIR\badban.ico" 0
   CreateDirectory "$SMPROGRAMS\Badban"
-  CreateShortcut "$SMPROGRAMS\Badban\Badban.lnk" "$INSTDIR\Badban.exe"
+  CreateShortcut "$SMPROGRAMS\Badban\Badban.lnk" "$INSTDIR\Badban.exe" "" "$INSTDIR\badban.ico" 0
   CreateShortcut "$SMPROGRAMS\Badban\Uninstall Badban.lnk" "$INSTDIR\uninstall.exe"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
+  WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayIcon" "$INSTDIR\badban.ico"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "Publisher" "${APP_PUBLISHER}"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
@@ -117,6 +119,7 @@ Section "Uninstall"
   Delete "$INSTDIR\engine\LICENSE-wintun"
   RMDir "$INSTDIR\engine"
   Delete "$INSTDIR\Badban.exe"
+  Delete "$INSTDIR\badban.ico"
   Delete "$INSTDIR\WindBro.exe"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\THIRD-PARTY-NOTICES.md"

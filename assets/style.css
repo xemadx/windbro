@@ -102,7 +102,7 @@ header { display: flex; align-items: center; gap: 12px; }
 .ping.good { color: #4ade80; } .ping.mid { color: #fbbf24; } .ping.bad { color: #f87171; } .ping.none { color: #64769c; }
 .star { background: none; border: none; cursor: pointer; font-size: 18px; color: #54678c; padding: 4px; }
 .star.fav { color: #fbbf24; }
-.login-wrap { flex: 1; display: grid; place-items: center; }
+.login-wrap { flex: 1; min-height: 0; overflow-y: auto; display: grid; place-items: start center; padding: 8px 2px 20px; }
 .login-card { width: min(420px, 100%); }
 .login-card h2 { font-size: 23px; font-weight: 800; margin-bottom: 6px; }
 .login-card p { color: var(--muted); font-size: 13.5px; line-height: 1.9; margin-bottom: 18px; }
