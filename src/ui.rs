@@ -68,12 +68,13 @@ fn tray_icon() -> Option<dioxus::desktop::trayicon::Icon> {
     .ok()
 }
 
-/// Optimistic click feedback: set synchronously in the click handler,
-/// before any async work, so the status card reacts the instant the user
-/// clicks instead of when the helper finally answers (UAC + engine start
-/// + real probe can take seconds). Also the debounce guard: while a
-/// pending action exists, further connect/disconnect clicks are ignored
-/// rather than queued behind it on the helper.
+/// Optimistic click feedback, set synchronously in the click handler.
+///
+/// Set before any async work, so the status card reacts the instant the
+/// user clicks instead of when the helper finally answers (UAC plus
+/// engine start plus a real probe can take seconds). It is also the
+/// debounce guard: while a pending action exists, further
+/// connect/disconnect clicks are ignored rather than queued.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Pending {
     Connecting,
@@ -269,12 +270,11 @@ fn App() -> Element {
                 let now = Instant::now();
                 let elapsed = now.duration_since(last).as_secs_f64();
                 last = now;
-                match crate::platform::tun_counters() {
-                    Some(counters) => speed.set(tracker.sample(counters, elapsed)),
-                    None => {
-                        tracker.reset();
-                        speed.set((0.0, 0.0));
-                    }
+                if let Some(counters) = crate::platform::tun_counters() {
+                    speed.set(tracker.sample(counters, elapsed));
+                } else {
+                    tracker.reset();
+                    speed.set((0.0, 0.0));
                 }
             }
         });
