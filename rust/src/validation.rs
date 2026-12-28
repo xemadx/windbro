@@ -194,7 +194,7 @@ pub mod captcha {
 
         /// Clamps piece x to the scene.
         #[must_use]
-        pub fn clamp_x0(&self, x0: f64) -> f64 {
+        pub const fn clamp_x0(&self, x0: f64) -> f64 {
             x0.clamp(0.0, self.max_x0)
         }
 
