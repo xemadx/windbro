@@ -27,7 +27,6 @@ jobs:
     defaults:
       run:
         shell: pwsh
-        working-directory: rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -38,7 +37,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: rust
+          workspaces: .
 
       - name: Format check
         run: cargo fmt --all -- --check
@@ -191,10 +190,10 @@ jobs:
         with:
           name: windbro-windows-x64
           path: |
-            rust/dist/WindBro-2.0.0-beta.2-setup-x64.exe
-            rust/dist/WindBro-2.0.0-beta.2-portable-x64.zip
-            rust/dist/SHA256SUMS
-            rust/dist/gui-screenshot.png
+            dist/WindBro-2.0.0-beta.2-setup-x64.exe
+            dist/WindBro-2.0.0-beta.2-portable-x64.zip
+            dist/SHA256SUMS
+            dist/gui-screenshot.png
           if-no-files-found: error
 
   release:

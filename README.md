@@ -1,60 +1,104 @@
-﻿# WindBro
+# WindBro برای ویندوز — نسخهٔ Rust
 
 <p align="center">
-  <img src="docs/windbro.png" alt="WindBro main screen" width="320">
+  <img src="docs/screenshot.png" alt="صفحهٔ ورود WindBro" width="420">
 </p>
 
-A Python client for Windows that sends your whole PC through Windscribe's HTTPS proxy servers
-(port 443), for networks that block normal VPN protocols. It follows the design of
-[acylicide/access](https://github.com/acylicide/access) and runs on the sing-box engine.
+WindBro یک کلاینت **غیررسمی** برای Windscribe روی ویندوز است که از اول با
+**Rust** بازنویسی شده؛ هم کد برنامه و هم رابط کاربری (Dioxus Desktop +
+WebView2)، بدون هیچ جاوااسکریپت دست‌نویس. ترافیک کل سیستم با موتور
+sing-box از سرورهای پروکسی HTTPS واینداسکرایب روی پورت ۴۴۳ رد می‌شود؛
+برای شبکه‌هایی که پروتکل‌های معمول VPN را مسدود می‌کنند.
 
-Licensed GPL-3.0-or-later because it ports logic from that project.
-It uses Windscribe's private client API with your own account. It can break if Windscribe
-changes that API, and Windscribe's terms of service may restrict it. Use at your own risk.
+> این پروژه هیچ ارتباط رسمی‌ای با Windscribe یا sing-box ندارد و از API
+> خصوصی کلاینت Windscribe با حساب خودتان استفاده می‌کند. اگر Windscribe
+> آن API را تغییر دهد ممکن است از کار بیفتد و شرایط استفادهٔ Windscribe
+> هم ممکن است محدودش کند. با مسئولیت خودتان استفاده کنید.
 
-## Setup (Windows 10/11 64-bit, Python 3.10+)
-    pip install -r requirements.txt
-    python fetch_engine.py      # optional: the app also offers to download sing-box if it is missing
-    double-click PyAccess.pyw   # approve the admin prompt; no terminal window
+نسخهٔ اصلی Python روی branch `main` دست‌نخورده باقی مانده؛ این branch
+(`rust-redesign`) بازنویسی کامل Rust است.
 
-Logs: logs\log (app errors) and logs\engine.log (sing-box).
+## امکانات
 
-## Use
-1. Sign in with your Windscribe username and password (2FA code only if you use it).
-   If a puzzle appears, drag the piece into the gap yourself. It is never solved automatically.
-2. All servers are ping-checked once at start. Best servers lists them fastest first (tap one to
-   select it, or check them all again while disconnected). Then press Connect.
-3. Status shows "Protected" and your new public IP. Closing the window (or tray -> Quit)
-   disconnects and exits.
+- رابط فارسی راست‌چین با فونت وزیرمتن و گزینهٔ انگلیسی
+- ورود با نام کاربری/رمز عبور، کد دومرحله‌ای (2FA) و کپچای کشویی
+- فهرست سرورها با پرچم واقعی کشورها، جست‌وجو، پینگ TLS و انتخاب
+  سریع‌ترین سرور، علاقه‌مندی‌ها و اخیرها
+- sing-box نسخهٔ **1.14.11** (آخرین پایدار) که در CI از ریلیز رسمی
+  دانلود و با SHA-256 پین‌شده بررسی می‌شود
+- رابط کاربری بدون دسترسی ادمین؛ فقط helper تونل هنگام اتصال با UAC
+  بالا می‌آید، هش موتور را بررسی می‌کند و کیل‌سوییچ WFP را اعمال می‌کند
+- «متصل» فقط بعد از probe واقعی مسیر پروکسی و گرفتن IP عمومی اعلام می‌شود
+- tray، تک‌نمونه (single-instance) و بستن به tray
+- لاگ پالایش‌شده (redacted) و خروجی امن لاگ
 
-## What it does and doesn't cover
-- TCP for every app. UDP is blocked while connected (games and calls won't work).
-- DNS stays inside the proxy (fake-IP answers, DoH to 1.1.1.1 through the proxy). IPv6 is captured too.
-- Private/LAN addresses and this app's own API calls go direct.
-- Kill switch is routing-based, like the original: traffic has no direct fallback while the engine
-  runs. If the engine itself stops, traffic goes direct until the app restarts it (status shows
-  "Not protected" meanwhile). Use Reset network if your internet gets stuck.
-- Switching servers restarts the engine (a brief drop). The original keeps the adapter up.
-- Your password is never stored. The session is saved encrypted for your Windows account
-  (%APPDATA%\WindBro\secrets.bin); Sign out deletes it. The temporary engine config that holds
-  the proxy credentials is deleted as soon as the engine has started.
+## امنیت
 
-## Files
-main.py (admin + start) · ui.py (Flet) · captcha.py · logsetup.py · windscribe_api.py · config_builder.py ·
-engine.py · net_utils.py · secrets_store.py · tray.py · fetch_engine.py · tests/
+- رمز عبور، کد دومرحله‌ای و اعتبارنامهٔ پروکسی **هرگز ذخیره یا لاگ
+  نمی‌شوند**؛ فقط هش نشست با DPAPI ویندوز نگهداری می‌شود.
+- دامنه‌های API فقط به‌صورت hardcoded و با allowlist سخت‌گیرانهٔ
+  پسوند hostname سرورها.
+- هیچ پروکسی محلی بدون احراز هویت و هیچ دورزدن تونل با نام پروسس وجود
+  ندارد؛ فقط مسیر دقیق فایل اجرایی خود WindBro و sing-box مستقیم است.
+- کانفیگ حاوی اعتبارنامه فقط در فایل تصادفیِ پوشهٔ محافظت‌شده با حذف
+  قطعی نوشته می‌شود.
 
-## Test
-    python -m unittest tests/test_core.py
+## دانلود
 
-## Package
-    pip install pyinstaller
-    flet pack main.py --name WindBro     (copy the engine\ folder next to WindBro.exe)
+آخرین نسخه را از صفحهٔ
+[Releases](https://github.com/xemadx/windbro/releases) بگیرید:
+نصب‌کنندهٔ `setup-x64.exe` یا نسخهٔ قابل‌حمل `portable-x64.zip`، همراه
+با فایل `SHA256SUMS` برای بررسی سلامت دانلود.
 
-## More info
-WindBro is an independent project, not affiliated with or endorsed by Windscribe or sing-box. It uses
-Windscribe's private client API with your own account, so it can break if Windscribe changes that API,
-and Windscribe's terms of service may restrict it.
+> ⚠️ فایل‌ها امضای کد (code signing) ندارند؛ ممکن است Windows
+> SmartScreen هنگام اجرا هشدار بدهد.
 
-## License
-[GNU General Public License v3.0 or later](LICENSE). It comes with no warranty. Third-party components
-keep their own licenses; see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+## بیلد از سورس
+
+پیش‌نیاز: Rust پایدار (نسخه در `rust-toolchain.toml`) روی ویندوز و
+WebView2 Runtime.
+
+```powershell
+cargo build --release --locked
+cargo test --locked --all-features
+```
+
+بیلد رسمی، تست‌ها، بررسی کانفیگ با sing-box واقعی، ساخت نصب‌کننده و
+تست نصب/حذف در GitHub Actions روی همین branch انجام می‌شود
+(`.github/workflows/rust.yml`).
+
+## محدودیت‌ها
+
+- بدون امضای کد؛ SmartScreen ممکن است هشدار بدهد.
+- کیل‌سوییچ WFP داینامیک است: اگر helper کشته شود فیلترها برداشته
+  می‌شوند تا برنامه دوباره باز شود.
+- UDP عمومی رد می‌شود (ماهیت پروکسی HTTPS روی TCP).
+- API خصوصی Windscribe است؛ ریسک تغییر API و شرایط استفاده وجود دارد.
+
+## لایسنس
+
+[GPL-3.0-or-later](LICENSE). مؤلفه‌های شخص ثالث در
+[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) آمده‌اند.
+
+---
+
+## English summary
+
+WindBro for Windows, rewritten from scratch in **100% Rust** (app code
+and UI; Dioxus Desktop + WebView2, no hand-written JavaScript). It
+routes the whole PC through Windscribe's HTTPS proxy servers on port
+443 using the pinned sing-box 1.14.11 engine, for networks that block
+normal VPN protocols. Persian RTL UI by default with an English
+toggle, real country flags, slider captcha + 2FA login, TLS ping and
+fastest-server selection. Only the session hash is stored (Windows
+DPAPI); passwords and proxy credentials are never stored or logged.
+Non-admin UI with an elevated tunnel helper (UAC), WFP kill switch,
+and "Connected" only after a real proxy probe.
+
+Unofficial project, not affiliated with Windscribe or sing-box; it
+uses Windscribe's private client API with your own account and may
+break or be restricted by Windscribe's terms. Downloads (installer +
+portable zip + SHA256SUMS) are on the
+[Releases](https://github.com/xemadx/windbro/releases) page; builds are
+not code-signed, so SmartScreen may warn. Licensed GPL-3.0-or-later.
+The original Python version remains untouched on `main`.
