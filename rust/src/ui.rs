@@ -10,6 +10,7 @@ use crate::ipc::HelperStatus;
 use crate::models::{Captcha, DataCenter, SessionInfo};
 use crate::service::Service;
 use crate::state::ConnectionState;
+use crate::validation::captcha::{Geometry as CaptchaGeometry, image_dimensions_b64};
 use dioxus::desktop::trayicon::{
     init_tray_icon,
     menu::{Menu, MenuItem, PredefinedMenuItem},
@@ -391,7 +392,14 @@ fn login_view(
                 let trail = captcha_trail();
                 let trail_x: Vec<i64> = trail.iter().map(|p| p.0).collect();
                 let trail_y: Vec<i64> = trail.iter().map(|p| p.1).collect();
-                let solution = captcha().map(|_| captcha_x());
+                let solution = captcha().map(|cap| {
+                    let (bg_w, bg_h) =
+                        image_dimensions_b64(&cap.background_b64).unwrap_or((221, 130));
+                    let (piece_w, piece_h) =
+                        image_dimensions_b64(&cap.slider_b64).unwrap_or((60, 70));
+                    CaptchaGeometry::new(bg_w, bg_h, piece_w, piece_h, cap.top)
+                        .solution(captcha_x() as f64)
+                });
                 let code = two_factor();
                 let result = service
                     .create_session(
@@ -450,29 +458,38 @@ fn login_view(
     let captcha_element = captcha_state.map(|cap| {
         let bg = image_data_uri(&cap.background_b64);
         let piece = image_data_uri(&cap.slider_b64);
-        let scale = CAPTCHA_STAGE_WIDTH / CAPTCHA_SPACE;
-        let piece_left = captcha_x() as f64 * scale;
-        let piece_top = cap.top as f64 * scale;
+        // Exact geometry: scene 221 units wide, piece sized/placed by
+        // the real bitmap scale (see validation::captcha::Geometry).
+        let (bg_w, bg_h) = image_dimensions_b64(&cap.background_b64).unwrap_or((221, 130));
+        let (piece_w, piece_h) = image_dimensions_b64(&cap.slider_b64).unwrap_or((60, 70));
+        let geo = CaptchaGeometry::new(bg_w, bg_h, piece_w, piece_h, cap.top);
+        let stage_scale = CAPTCHA_STAGE_WIDTH / CAPTCHA_SPACE;
+        let piece_left = geo.clamp_x0(captcha_x() as f64) * stage_scale;
+        let piece_top = geo.piece_top_units * stage_scale;
+        let piece_width = geo.piece_width_units * stage_scale;
+        let piece_height = geo.piece_height_units * stage_scale;
+        let scene_height = geo.scene_height;
         rsx! {
             div { class: "captcha-box",
                 div {
                     class: "captcha-stage",
-                    style: "background-image: url({bg}); width: {CAPTCHA_STAGE_WIDTH}px; margin: 0 auto;",
+                    style: "background-image: url({bg}); width: {CAPTCHA_STAGE_WIDTH}px; aspect-ratio: 221 / {scene_height}; margin: 0 auto;",
                     onmousedown: move |evt| {
                         captcha_dragging.set(true);
-                        let x = evt.element_coordinates().x / scale;
-                        captcha_x.set(x.clamp(0.0, CAPTCHA_SPACE) as i64);
-                        captcha_trail.set(vec![(captcha_x(), 0)]);
+                        let x = geo.clamp_x0(evt.element_coordinates().x / stage_scale);
+                        captcha_x.set(x.round() as i64);
+                        let y = (evt.element_coordinates().y / stage_scale).round() as i64;
+                        captcha_trail.set(vec![(geo.trail_x(x), y.clamp(-50, 2000))]);
                     },
                     onmousemove: move |evt| {
                         if captcha_dragging() {
                             let coords = evt.element_coordinates();
-                            let x = (coords.x / scale).clamp(0.0, CAPTCHA_SPACE) as i64;
-                            let y = (coords.y / scale) as i64;
-                            captcha_x.set(x);
+                            let x = geo.clamp_x0(coords.x / stage_scale);
+                            let y = (coords.y / stage_scale).round() as i64;
+                            captcha_x.set(x.round() as i64);
                             captcha_trail.with_mut(|trail| {
                                 if trail.len() < 50 {
-                                    trail.push((x, y.clamp(-50, 400)));
+                                    trail.push((geo.trail_x(x), y.clamp(-50, 2000)));
                                 }
                             });
                         }
@@ -482,7 +499,7 @@ fn login_view(
                     img {
                         class: "captcha-piece",
                         src: "{piece}",
-                        style: "left: {piece_left}px; top: {piece_top}px; width: 83px;",
+                        style: "left: {piece_left}px; top: {piece_top}px; width: {piece_width}px; height: {piece_height}px;",
                         draggable: false,
                     }
                 }

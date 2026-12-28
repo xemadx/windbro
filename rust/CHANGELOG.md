@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.0-beta.2 — captcha geometry fix
+
+- Slider captcha now uses the exact bitmap geometry: piece sized and
+  placed by the real scale (221 / background width), stage aspect from
+  the real background, solution submitted in bitmap pixels. The fixed
+  83px piece, cropped background and scene-unit solution made the
+  captcha unsolvable.
+
 ## 2.0.0-beta.1 — Rust redesign (in development)
 
 - Complete rewrite in 100% Rust (Dioxus Desktop UI, Persian RTL + English).

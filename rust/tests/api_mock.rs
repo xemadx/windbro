@@ -163,7 +163,7 @@ async fn captcha_out_of_bounds_is_rejected_before_network() {
     let base = spawn_mock().await;
     let api = WindscribeApi::with_base_override(&base).expect("api");
     let error = api
-        .create_session("emad", "pw", None, Some(999), Some(&[0]), Some(&[0]), None)
+        .create_session("emad", "pw", None, Some(9999), Some(&[0]), Some(&[0]), None)
         .await
         .expect_err("must fail");
     assert!(error.to_string().contains("captcha"), "{error}");

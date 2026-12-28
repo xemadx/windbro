@@ -113,8 +113,11 @@ pub fn clean_country_code(value: &str) -> String {
 pub mod captcha {
     use crate::error::{Error, Result};
 
-    /// Width of the captcha coordinate space.
+    /// Width of the captcha coordinate space (scene units).
     pub const SPACE_WIDTH: i64 = 221;
+    /// The submitted solution is in original bitmap pixels
+    /// (`x0 / scale`), so it can exceed the 221-unit scene width.
+    pub const MAX_SOLUTION: i64 = 4096;
     /// Maximum trail points accepted.
     pub const MAX_TRAIL: usize = 50;
     /// Maximum base64 length of one captcha image.
@@ -124,7 +127,7 @@ pub mod captcha {
 
     /// Validates a captcha solution and drag trail.
     pub fn validate_solution(solution: i64, trail_x: &[i64], trail_y: &[i64]) -> Result<()> {
-        if !(0..=SPACE_WIDTH).contains(&solution) {
+        if !(0..=MAX_SOLUTION).contains(&solution) {
             return Err(Error::Validation("captcha solution out of bounds".into()));
         }
         if trail_x.len() != trail_y.len() || trail_x.len() > MAX_TRAIL {
@@ -133,11 +136,106 @@ pub mod captcha {
             ));
         }
         if trail_x.iter().any(|x| !(0..=SPACE_WIDTH).contains(x))
-            || trail_y.iter().any(|y| !(-50..=400).contains(y))
+            || trail_y.iter().any(|y| !(-50..=2000).contains(y))
         {
             return Err(Error::Validation("captcha trail out of bounds".into()));
         }
         Ok(())
+    }
+
+    /// Exact slider-captcha geometry (same semantics as the original
+    /// client): scene is 221 units wide, `scale = 221 / bg.width`,
+    /// scene height `bg.height * scale`; the piece is drawn at
+    /// `(x0, top * scale)` sized `(piece.width * scale,
+    /// piece.height * scale)` scene units, `top` in bitmap pixels,
+    /// `x0` clamped to `[0, 221 - piece.width * scale]`. The
+    /// solution is `round(x0 / scale)` bitmap pixels; trail x is
+    /// rounded x0 and trail y the touch y, both scene units.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    pub struct Geometry {
+        pub scale: f64,
+        pub scene_height: f64,
+        pub piece_width_units: f64,
+        pub piece_height_units: f64,
+        pub piece_top_units: f64,
+        pub max_x0: f64,
+    }
+
+    impl Geometry {
+        #[must_use]
+        pub fn new(
+            background_width: u32,
+            background_height: u32,
+            piece_width: u32,
+            piece_height: u32,
+            top: i64,
+        ) -> Self {
+            let scale = SPACE_WIDTH as f64 / f64::from(background_width.max(1));
+            let piece_width_units = f64::from(piece_width) * scale;
+            Self {
+                scale,
+                scene_height: f64::from(background_height) * scale,
+                piece_width_units,
+                piece_height_units: f64::from(piece_height) * scale,
+                piece_top_units: top as f64 * scale,
+                max_x0: (SPACE_WIDTH as f64 - piece_width_units).max(0.0),
+            }
+        }
+
+        #[must_use]
+        pub fn clamp_x0(&self, x0: f64) -> f64 {
+            x0.clamp(0.0, self.max_x0)
+        }
+
+        /// Submitted solution: original bitmap pixels.
+        #[must_use]
+        #[allow(clippy::cast_possible_truncation)]
+        pub fn solution(&self, x0: f64) -> i64 {
+            (self.clamp_x0(x0) / self.scale).round() as i64
+        }
+
+        /// Trail x: scene units.
+        #[must_use]
+        #[allow(clippy::cast_possible_truncation)]
+        pub fn trail_x(&self, x0: f64) -> i64 {
+            self.clamp_x0(x0).round() as i64
+        }
+    }
+
+    /// Reads PNG/JPEG pixel dimensions from a base64 image header
+    /// without decoding the whole image. `None` if unrecognized.
+    #[must_use]
+    pub fn image_dimensions_b64(value: &str) -> Option<(u32, u32)> {
+        use base64::Engine as _;
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .ok()?;
+        if decoded.starts_with(&[0x89, b'P', b'N', b'G']) && decoded.len() >= 24 {
+            let width = u32::from_be_bytes(decoded[16..20].try_into().ok()?);
+            let height = u32::from_be_bytes(decoded[20..24].try_into().ok()?);
+            return (width > 0 && height > 0).then_some((width, height));
+        }
+        if decoded.starts_with(&[0xFF, 0xD8]) {
+            let mut i = 2_usize;
+            while i + 9 < decoded.len() {
+                if decoded[i] != 0xFF {
+                    return None;
+                }
+                let marker = decoded[i + 1];
+                let len = usize::from(u16::from_be_bytes([decoded[i + 2], decoded[i + 3]]));
+                if len < 2 {
+                    return None;
+                }
+                // SOF0..SOF15 except DHT (C4), JPG (C8), DAC (CC).
+                if (0xC0..=0xCF).contains(&marker) && ![0xC4, 0xC8, 0xCC].contains(&marker) {
+                    let height = u32::from(u16::from_be_bytes([decoded[i + 5], decoded[i + 6]]));
+                    let width = u32::from(u16::from_be_bytes([decoded[i + 7], decoded[i + 8]]));
+                    return (width > 0 && height > 0).then_some((width, height));
+                }
+                i += 2 + len;
+            }
+        }
+        None
     }
 
     /// Validates one base64 captcha image: size cap, decodable, PNG or JPEG.
@@ -202,6 +300,37 @@ mod tests {
         ] {
             assert!(validate_proxy_hostname(host).is_err(), "{host}");
         }
+    }
+
+    #[test]
+    fn captcha_geometry_matches_real_challenge() {
+        // Background 442x260, piece 120x140, top=70, hole at x=300.
+        let geo = captcha::Geometry::new(442, 260, 120, 140, 70);
+        assert!((geo.scale - 0.5).abs() < 1e-9);
+        assert!((geo.scene_height - 130.0).abs() < 1e-9);
+        assert!((geo.piece_width_units - 60.0).abs() < 1e-9);
+        assert!((geo.piece_height_units - 70.0).abs() < 1e-9);
+        assert!((geo.piece_top_units - 35.0).abs() < 1e-9);
+        assert!((geo.max_x0 - 161.0).abs() < 1e-9);
+        assert_eq!(geo.solution(150.0), 300);
+        assert_eq!(geo.trail_x(150.4), 150);
+        assert_eq!(geo.solution(999.0), 322);
+        assert!(captcha::validate_solution(300, &[0, 75, 150], &[70, 68, 70]).is_ok());
+        assert!(captcha::validate_solution(4097, &[0], &[70]).is_err());
+        assert!(captcha::validate_solution(300, &[300], &[70]).is_err());
+    }
+
+    #[test]
+    fn captcha_image_dimensions_from_png_header() {
+        use base64::Engine as _;
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png.extend_from_slice(&13_u32.to_be_bytes());
+        png.extend_from_slice(b"IHDR");
+        png.extend_from_slice(&442_u32.to_be_bytes());
+        png.extend_from_slice(&260_u32.to_be_bytes());
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+        assert_eq!(captcha::image_dimensions_b64(&b64), Some((442, 260)));
+        assert_eq!(captcha::image_dimensions_b64("not-base64!!"), None);
     }
 
     #[test]

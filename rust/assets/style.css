@@ -129,9 +129,9 @@ header { display: flex; align-items: center; gap: 12px; }
 }
 .captcha-box { margin: 4px 0 14px; }
 .captcha-stage {
-  position: relative; width: 100%; aspect-ratio: 221 / 110; border-radius: 14px;
+  position: relative; border-radius: 14px;
   overflow: hidden; border: 1px solid var(--line); touch-action: none; cursor: grab;
-  background-size: cover; background-position: center;
+  background-size: 100% 100%; background-repeat: no-repeat;
 }
 .captcha-stage:active { cursor: grabbing; }
 .captcha-piece { position: absolute; filter: drop-shadow(0 4px 10px rgba(0,0,0,.55)); pointer-events: none; }

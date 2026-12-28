@@ -5,9 +5,8 @@ Unofficial Windscribe client for Windows, rewritten from scratch in
 the whole PC through Windscribe's HTTPS proxy servers on port 443 using the
 pinned sing-box engine, for networks that block normal VPN protocols.
 
-> Status: active development on the `rust-redesign` branch. The Python
-> version remains on `main`. Do not treat this branch as a finished release
-> until CI is green and a tagged build is published.
+> Status: `v2.0.0-beta.1` published from this branch (`rust-redesign`).
+> The original Python version remains untouched on `main`.
 
 ## Design goals
 

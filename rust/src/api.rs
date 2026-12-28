@@ -84,7 +84,7 @@ pub fn parse_auth_token(data: &Value) -> Result<AuthToken> {
             captcha::validate_image_b64(&background)?;
             captcha::validate_image_b64(&slider)?;
             let top = as_i64(cap.get("top")).unwrap_or(0);
-            if !(-50..=400).contains(&top) {
+            if !(-50..=2000).contains(&top) {
                 return Err(Error::InvalidResponse("captcha top out of bounds".into()));
             }
             Some(Captcha {

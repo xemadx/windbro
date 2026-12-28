@@ -30,7 +30,7 @@ proptest! {
         trail in prop::collection::vec(-100_i64..500, 0..80),
     ) {
         let result = captcha::validate_solution(solution, &trail, &trail);
-        let expected_ok = (0..=221).contains(&solution)
+        let expected_ok = (0..=4096).contains(&solution)
             && trail.len() <= 50
             && trail.iter().all(|x| (0..=221).contains(x));
         prop_assert_eq!(result.is_ok(), expected_ok);
