@@ -172,7 +172,8 @@ pub mod captcha {
     impl Geometry {
         /// Builds the geometry from bitmap dimensions and `top`.
         #[must_use]
-        pub const fn new(
+        #[allow(clippy::missing_const_for_fn)]
+        pub fn new(
             background_width: u32,
             background_height: u32,
             piece_width: u32,
