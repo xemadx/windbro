@@ -121,7 +121,7 @@ jobs:
           }
           $exe = Get-Item "$stage/WindBro.exe"
           Write-Host "WindBro.exe size: $($exe.Length) bytes"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/WindBro-2.0.0-beta.1-portable-x64.zip" -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/WindBro-2.0.0-beta.2-portable-x64.zip" -Force
 
       - name: Install NSIS (pinned)
         run: |
@@ -132,14 +132,14 @@ jobs:
       - name: Build NSIS installer
         run: |
           makensis /VERSION
-          makensis /DSTAGE_DIR="$PWD\dist\WindBro" /DOUT_FILE="$PWD\dist\WindBro-2.0.0-beta.1-setup-x64.exe" installer\windbro.nsi
+          makensis /DSTAGE_DIR="$PWD\dist\WindBro" /DOUT_FILE="$PWD\dist\WindBro-2.0.0-beta.2-setup-x64.exe" installer\windbro.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 
       - name: Smoke test silent install and uninstall
         run: |
           $ErrorActionPreference = "Stop"
           $installDir = Join-Path $env:RUNNER_TEMP "WindBroSmoke"
-          $setup = Resolve-Path "dist/WindBro-2.0.0-beta.1-setup-x64.exe"
+          $setup = Resolve-Path "dist/WindBro-2.0.0-beta.2-setup-x64.exe"
           $proc = Start-Process $setup -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "installer exited $($proc.ExitCode)" }
           foreach ($file in @("WindBro.exe", "engine\sing-box.exe", "engine\libcronet.dll", "engine\wintun.dll", "uninstall.exe")) {
@@ -191,8 +191,8 @@ jobs:
         with:
           name: windbro-windows-x64
           path: |
-            rust/dist/WindBro-2.0.0-beta.1-setup-x64.exe
-            rust/dist/WindBro-2.0.0-beta.1-portable-x64.zip
+            rust/dist/WindBro-2.0.0-beta.2-setup-x64.exe
+            rust/dist/WindBro-2.0.0-beta.2-portable-x64.zip
             rust/dist/SHA256SUMS
             rust/dist/gui-screenshot.png
           if-no-files-found: error
