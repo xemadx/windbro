@@ -56,7 +56,7 @@
         "fdfe:dcba:9876::1/126"
       ],
       "auto_route": true,
-      "interface_name": "WindBro",
+      "interface_name": "Badban",
       "mtu": 9000,
       "stack": "mixed",
       "strict_route": true,
