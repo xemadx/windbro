@@ -52,6 +52,201 @@ pub fn launch() {
         .launch(App);
 }
 
+/// Demo scene requested via `--demo <scene>` (CI screenshots only;
+/// compiled in only with the `demo` feature, never in releases).
+#[cfg(feature = "demo")]
+static DEMO_SCENE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Launches the UI in a fake-data demo scene for screenshots.
+/// No network, no credentials, no helper: every value is invented
+/// and the UI carries a visible demo label.
+#[cfg(feature = "demo")]
+pub fn launch_demo(scene: String) {
+    let _ = DEMO_SCENE.set(scene);
+    launch();
+}
+
+#[cfg(feature = "demo")]
+fn demo_scene() -> Option<String> {
+    DEMO_SCENE.get().cloned()
+}
+
+#[cfg(not(feature = "demo"))]
+const fn demo_scene() -> Option<String> {
+    None
+}
+
+#[cfg(feature = "demo")]
+fn demo_servers() -> Vec<DataCenter> {
+    use crate::models::ProxyHost;
+    let make =
+        |id, code: &str, country: &str, city: &str, nick: &str, pro, host: &str| DataCenter {
+            id,
+            country_code: code.into(),
+            country_name: country.into(),
+            city: city.into(),
+            nick: nick.into(),
+            pro_only: pro,
+            hosts: vec![ProxyHost {
+                hostname: host.into(),
+                weight: 1,
+            }],
+        };
+    vec![
+        make(
+            1,
+            "NL",
+            "Netherlands",
+            "Amsterdam",
+            "Canal",
+            false,
+            "ams-001.windscribe.com",
+        ),
+        make(
+            2,
+            "DE",
+            "Germany",
+            "Frankfurt",
+            "Castle",
+            false,
+            "fra-001.windscribe.com",
+        ),
+        make(
+            3,
+            "GB",
+            "United Kingdom",
+            "London",
+            "Crumpets",
+            false,
+            "lon-001.windscribe.com",
+        ),
+        make(
+            4,
+            "FR",
+            "France",
+            "Paris",
+            "Jardin",
+            true,
+            "par-001.windscribe.com",
+        ),
+        make(
+            5,
+            "US",
+            "United States",
+            "New York",
+            "Empire",
+            false,
+            "nyc-001.windscribe.com",
+        ),
+        make(
+            6,
+            "TR",
+            "Turkey",
+            "Istanbul",
+            "Ottoman",
+            true,
+            "ist-001.windscribe.com",
+        ),
+    ]
+}
+
+#[cfg(not(feature = "demo"))]
+const fn demo_servers() -> Vec<DataCenter> {
+    Vec::new()
+}
+
+#[cfg(feature = "demo")]
+fn demo_session() -> Option<SessionInfo> {
+    Some(SessionInfo {
+        auth_hash: zeroize::Zeroizing::new("demo".into()),
+        username: "demo-user".into(),
+        is_premium: true,
+        loc_hash: None,
+        traffic_used: 0,
+        traffic_max: -1,
+        alc: Vec::new(),
+    })
+}
+
+#[cfg(not(feature = "demo"))]
+const fn demo_session() -> Option<SessionInfo> {
+    None
+}
+
+#[cfg(feature = "demo")]
+fn demo_captcha() -> Option<Captcha> {
+    Some(Captcha {
+        top: 54,
+        background_b64: include_str!("../assets/demo-captcha-bg.b64.txt")
+            .trim()
+            .to_owned(),
+        slider_b64: include_str!("../assets/demo-captcha-piece.b64.txt")
+            .trim()
+            .to_owned(),
+    })
+}
+
+#[cfg(not(feature = "demo"))]
+const fn demo_captcha() -> Option<Captcha> {
+    None
+}
+
+#[cfg(feature = "demo")]
+fn demo_status(scene: Option<&str>) -> Option<HelperStatus> {
+    let label = Some("Netherlands — Amsterdam – Canal".to_owned());
+    match scene {
+        Some("main-connected" | "settings") => Some(HelperStatus {
+            state: ConnectionState::Connected {
+                public_ip: Some("203.0.113.7".into()),
+            },
+            label,
+            kill_switch_active: true,
+            restarts: 0,
+        }),
+        Some("reconnecting") => Some(HelperStatus {
+            state: ConnectionState::Reconnecting,
+            label,
+            kill_switch_active: true,
+            restarts: 1,
+        }),
+        Some("main-disconnected" | "servers-ping") => Some(HelperStatus {
+            state: ConnectionState::Disconnected,
+            label: None,
+            kill_switch_active: false,
+            restarts: 0,
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(not(feature = "demo"))]
+const fn demo_status(_scene: Option<&str>) -> Option<HelperStatus> {
+    None
+}
+
+#[cfg(feature = "demo")]
+fn demo_pings(scene: Option<&str>) -> HashMap<i64, Option<u32>> {
+    if matches!(scene, Some("servers-ping" | "main-connected" | "settings")) {
+        [
+            (1, Some(84)),
+            (2, Some(112)),
+            (3, Some(141)),
+            (4, Some(168)),
+            (5, Some(238)),
+            (6, None),
+        ]
+        .into_iter()
+        .collect()
+    } else {
+        HashMap::new()
+    }
+}
+
+#[cfg(not(feature = "demo"))]
+fn demo_pings(_scene: Option<&str>) -> HashMap<i64, Option<u32>> {
+    HashMap::new()
+}
+
 /// App/window/tray icon: the Badban logo, embedded as raw RGBA.
 fn app_icon() -> Option<dioxus::desktop::tao::window::Icon> {
     const SIZE: u32 = 64;
@@ -119,47 +314,100 @@ const fn ping_class(ping: Option<Option<u32>>) -> &'static str {
 
 #[component]
 fn App() -> Element {
+    let demo = demo_scene();
+    let is_demo = demo.is_some();
+    let demo_name = demo.as_deref();
     let service = use_hook(|| Service::new().ok());
-    let mut screen = use_signal(|| Screen::Loading);
+    let mut screen = use_signal(|| match demo_name {
+        Some("login" | "captcha") => Screen::Login,
+        Some(_) => Screen::Main,
+        None => Screen::Loading,
+    });
     let mut language = use_signal(|| {
         service.as_ref().map_or(Language::Fa, |s| {
             Language::from_code(&s.settings().language)
         })
     });
     let mut error = use_signal(|| Option::<String>::None);
-    let notice = use_signal(|| Option::<String>::None);
+    let notice =
+        use_signal(|| is_demo.then(|| "حالت نمایشی (demo) — همه داده‌ها ساختگی‌اند".to_owned()));
     let busy = use_signal(|| false);
-    let log_lines = use_signal(Vec::<String>::new);
-    let show_log = use_signal(|| false);
+    let log_lines = use_signal(|| {
+        if demo_name == Some("settings") {
+            vec![
+                "demo: connected to Netherlands — Amsterdam".to_owned(),
+                "demo: watchdog probe ok, exit IP 203.0.113.7".to_owned(),
+            ]
+        } else {
+            Vec::new()
+        }
+    });
+    let show_log = use_signal(|| demo_name == Some("settings"));
 
     // Login state.
-    let username = use_signal(String::new);
-    let password = use_signal(String::new);
+    let username = use_signal(|| {
+        if is_demo {
+            "demo-user".to_owned()
+        } else {
+            String::new()
+        }
+    });
+    let password = use_signal(|| {
+        if is_demo {
+            "demo-password".to_owned()
+        } else {
+            String::new()
+        }
+    });
     let two_factor = use_signal(String::new);
     let secure_token = use_signal(|| Option::<String>::None);
-    let captcha = use_signal(|| Option::<Captcha>::None);
+    let captcha = use_signal(|| {
+        if demo_name == Some("captcha") {
+            demo_captcha()
+        } else {
+            None
+        }
+    });
     let captcha_x = use_signal(|| 0_i64);
     let captcha_dragging = use_signal(|| false);
     let captcha_trail = use_signal(Vec::<(i64, i64)>::new);
 
     // Main state.
-    let mut session = use_signal(|| Option::<SessionInfo>::None);
-    let mut servers = use_signal(Vec::<DataCenter>::new);
-    let pings = use_signal(HashMap::<i64, Option<u32>>::new);
+    let mut session = use_signal(|| if is_demo { demo_session() } else { None });
+    let mut servers = use_signal(|| if is_demo { demo_servers() } else { Vec::new() });
+    let pings = use_signal(|| demo_pings(demo_name));
     let pinging = use_signal(|| false);
     let search = use_signal(String::new);
-    let mut selected_id = use_signal(|| Option::<i64>::None);
-    let mut status = use_signal(|| Option::<HelperStatus>::None);
-    let speed = use_signal(|| (0.0_f64, 0.0_f64));
-    let pending = use_signal(|| Option::<Pending>::None);
-    let flash = use_signal(|| Option::<Flash>::None);
-    let favorites = use_signal(|| {
-        service
-            .as_ref()
-            .map_or_else(Vec::new, |s| s.settings().favorites)
+    let mut selected_id = use_signal(|| is_demo.then_some(1));
+    let mut status = use_signal(|| demo_status(demo_name));
+    let speed = use_signal(|| {
+        if demo_name == Some("main-connected") {
+            (18.6 * 1024.0 * 1024.0, 4.2 * 1024.0 * 1024.0)
+        } else {
+            (0.0_f64, 0.0_f64)
+        }
     });
-    let allow_lan = use_signal(|| service.as_ref().is_some_and(|s| s.settings().allow_lan));
-    let kill_switch = use_signal(|| service.as_ref().is_some_and(|s| s.settings().kill_switch));
+    let pending = use_signal(|| Option::<Pending>::None);
+    let flash = use_signal(|| {
+        if demo_name == Some("main-connected") {
+            Some(Flash::On)
+        } else {
+            None
+        }
+    });
+    let favorites = use_signal(|| {
+        if is_demo {
+            vec![2]
+        } else {
+            service
+                .as_ref()
+                .map_or_else(Vec::new, |s| s.settings().favorites)
+        }
+    });
+    let allow_lan =
+        use_signal(|| is_demo || service.as_ref().is_some_and(|s| s.settings().allow_lan));
+    let kill_switch =
+        use_signal(|| is_demo || service.as_ref().is_some_and(|s| s.settings().kill_switch));
 
     let lang = language();
     let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
@@ -204,6 +452,9 @@ fn App() -> Element {
         use_future(move || {
             let service = service.clone();
             async move {
+                if is_demo {
+                    return;
+                }
                 let Some(service) = service.clone() else {
                     error.set(Some("Badban could not open its data directory.".into()));
                     screen.set(Screen::Login);
@@ -237,6 +488,9 @@ fn App() -> Element {
         use_future(move || {
             let service = service.clone();
             async move {
+                if is_demo {
+                    return;
+                }
                 loop {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     if let Some(service) = &service {
@@ -254,6 +508,9 @@ fn App() -> Element {
     {
         let mut speed = speed;
         use_future(move || async move {
+            if is_demo {
+                return;
+            }
             let mut tracker = RateTracker::default();
             let mut last = Instant::now();
             loop {
@@ -680,6 +937,7 @@ fn main_view(
         .as_ref()
         .map_or(ConnectionState::Disconnected, |s| s.state.clone());
     let connected = state.is_connected() && pending() != Some(Pending::Disconnecting);
+    let helper_busy = state.is_busy();
     let state_busy = state.is_busy() || busy() || pending().is_some();
     let public_ip = match &state {
         ConnectionState::Connected { public_ip } => public_ip.clone(),
@@ -725,8 +983,8 @@ fn main_view(
             ConnectionState::Reconnecting => (
                 t("در حال اتصال دوباره…", "Reconnecting…"),
                 t(
-                    "موتور قطع شد؛ WindBro دارد خودش وصلش می‌کند.",
-                    "The engine dropped; WindBro is restarting it.",
+                    "اتصال افتاد؛ دارد به همان سرور دوباره وصل می‌شود. برای قطع کامل دکمه را بزن.",
+                    "Connection dropped; reconnecting to the same server. Press the button to disconnect.",
                 )
                 .to_owned(),
             ),
@@ -789,7 +1047,11 @@ fn main_view(
             if pending().is_some() {
                 return; // debounce: ignore clicks while an action runs
             }
-            if connected {
+            // Manual disconnect always wins — including while the
+            // watchdog is reconnecting on its own. (Previously the
+            // busy state swallowed the click and the user could not
+            // stop an automatic reconnect.)
+            if connected || helper_busy {
                 let Some(service) = service.clone() else {
                     return;
                 };
@@ -810,9 +1072,6 @@ fn main_view(
                         }
                     });
                 });
-                return;
-            }
-            if state_busy {
                 return;
             }
             let list = servers();
@@ -978,10 +1237,12 @@ fn main_view(
         format!("{} · {plan}", info.username)
     });
 
+    let reconnecting = matches!(state, ConnectionState::Reconnecting);
     let hero_class = match flash() {
         Some(Flash::On) => "card hero hero-on flash-on",
         Some(Flash::Off) => "card hero flash-off",
         None if connected => "card hero hero-on",
+        None if reconnecting => "card hero hero-reconnecting",
         None => "card hero",
     };
     let power_class = if pending().is_some() || (state_busy && !connected) {
@@ -1009,7 +1270,7 @@ fn main_view(
                 button {
                     class: "{power_class}",
                     onclick: power_click,
-                    if pending().is_some() {
+                    if pending().is_some() || reconnecting {
                         div { class: "spinner power-spinner" }
                     } else {
                         span { class: "power-icon", "{power_icon}" }
@@ -1021,7 +1282,7 @@ fn main_view(
                         "{status_sub}"
                         if let Some(ip) = public_ip {
                             br {}
-                            {t("آی‌پی عمومی: ", "Public IP: ")}
+                            {t("آی‌پی خروجی: ", "Exit IP: ")}
                             span { class: "ip", "{ip}" }
                         }
                         if let Some(current) = &current_status {

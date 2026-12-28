@@ -29,6 +29,15 @@
 //!   Telegram uploads crawl and the app drops to "Connecting..." on each
 //!   switch. No urltest outbound exists anymore, so the exit IP is fixed
 //!   for the whole session.
+//! - TCP keepalive on the proxy outbound is 30s/15s instead of
+//!   sing-box's 5m/75s default: idle CONNECT streams (a quiet Telegram
+//!   or SSH session) keep their NAT mapping and outer TCP connection
+//!   alive instead of being silently dropped by the server or a middle
+//!   box, and a dead peer is detected in well under a minute. This is
+//!   the client-side half of keeping one session — and its exit IP —
+//!   stable; a server that rotates egress IPs per connection cannot be
+//!   pinned from the client (the watchdog then just keeps the
+//!   displayed IP honest).
 //! - Engine log level is `warn`: `info` wrote a line per connection to
 //!   disk (and through antivirus scanning) on the data path's host.
 //! - `stack: mixed` (system TCP, gVisor UDP) and
@@ -104,7 +113,9 @@ pub fn build_config(
             "username": creds.username,
             "password": creds.password.as_str(),
             "tls": { "enabled": true, "server_name": hostname },
-            "connect_timeout": "8s"
+            "connect_timeout": "8s",
+            "tcp_keep_alive": "30s",
+            "tcp_keep_alive_interval": "15s"
         }),
         json!({ "type": "direct", "tag": "direct" }),
     ];
@@ -236,6 +247,8 @@ mod tests {
         assert!(!text.contains("urltest"), "{text}");
         assert!(!text.contains("interrupt_exist_connections"), "{text}");
         assert_eq!(cfg["outbounds"].as_array().map(Vec::len), Some(2));
+        assert_eq!(cfg["outbounds"][0]["tcp_keep_alive"], "30s");
+        assert_eq!(cfg["outbounds"][0]["tcp_keep_alive_interval"], "15s");
         assert_eq!(cfg["outbounds"][0]["tag"], "proxy");
         assert_eq!(cfg["outbounds"][0]["type"], "http");
         assert_eq!(cfg["inbounds"].as_array().map(Vec::len), Some(1));

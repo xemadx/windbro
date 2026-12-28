@@ -122,7 +122,7 @@ jobs:
           }
           $exe = Get-Item "$stage/Badban.exe"
           Write-Host "Badban.exe size: $($exe.Length) bytes"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Badban-2.0.0-beta.6-portable-x64.zip" -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Badban-2.0.0-beta.7-portable-x64.zip" -Force
 
       - name: Install NSIS (pinned)
         run: |
@@ -133,14 +133,14 @@ jobs:
       - name: Build NSIS installer
         run: |
           makensis /VERSION
-          makensis /DSTAGE_DIR="$PWD\dist\Badban" /DOUT_FILE="$PWD\dist\Badban-2.0.0-beta.6-setup-x64.exe" installer\windbro.nsi
+          makensis /DSTAGE_DIR="$PWD\dist\Badban" /DOUT_FILE="$PWD\dist\Badban-2.0.0-beta.7-setup-x64.exe" installer\windbro.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 
       - name: Smoke test silent install and uninstall
         run: |
           $ErrorActionPreference = "Stop"
           $installDir = Join-Path $env:RUNNER_TEMP "BadbanSmoke"
-          $setup = Resolve-Path "dist/Badban-2.0.0-beta.6-setup-x64.exe"
+          $setup = Resolve-Path "dist/Badban-2.0.0-beta.7-setup-x64.exe"
           $proc = Start-Process $setup -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "installer exited $($proc.ExitCode)" }
           foreach ($file in @("Badban.exe", "engine\sing-box.exe", "engine\libcronet.dll", "engine\wintun.dll", "uninstall.exe")) {
@@ -179,6 +179,61 @@ jobs:
           }
           if (-not $alive) { throw "GUI exited during smoke" }
 
+
+      - name: Demo screenshots (fake data, demo feature only)
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Separate demo build: the release installer/portable above
+          # were built WITHOUT the demo feature and stay untouched.
+          cargo build --locked --release --features demo
+          if ($LASTEXITCODE -ne 0) { throw "demo build failed" }
+          New-Item -ItemType Directory -Force dist/demo, dist/screenshots | Out-Null
+          Copy-Item target/release/Badban.exe dist/demo/Badban.exe
+          Add-Type -AssemblyName System.Windows.Forms
+          Add-Type -AssemblyName System.Drawing
+          Add-Type @"
+          using System;
+          using System.Runtime.InteropServices;
+          public static class Win32Shot {
+            [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
+            [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+            [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+          }
+          "@
+          $scenes = @("login", "captcha", "main-disconnected", "main-connected", "servers-ping", "settings", "reconnecting")
+          foreach ($scene in $scenes) {
+            $proc = Start-Process "dist/demo/Badban.exe" -ArgumentList "--demo", $scene -PassThru
+            try {
+              $handle = [IntPtr]::Zero
+              for ($i = 0; $i -lt 40; $i++) {
+                Start-Sleep -Milliseconds 500
+                $proc.Refresh()
+                if ($proc.HasExited) { throw "demo $scene exited early ($($proc.ExitCode))" }
+                if ($proc.MainWindowHandle -ne [IntPtr]::Zero) { $handle = $proc.MainWindowHandle; break }
+              }
+              if ($handle -eq [IntPtr]::Zero) { throw "demo $scene window never appeared" }
+              [void][Win32Shot]::SetForegroundWindow($handle)
+              Start-Sleep -Seconds 4
+              $rect = New-Object Win32Shot+RECT
+              if (-not [Win32Shot]::GetWindowRect($handle, [ref]$rect)) { throw "GetWindowRect failed for $scene" }
+              $width = $rect.Right - $rect.Left
+              $height = $rect.Bottom - $rect.Top
+              if ($width -lt 300 -or $height -lt 400) { throw "demo $scene window too small: ${width}x${height}" }
+              $bitmap = New-Object System.Drawing.Bitmap $width, $height
+              $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+              $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
+              $out = "dist/screenshots/badban-windows-$scene.png"
+              $bitmap.Save("$PWD/$out")
+              $graphics.Dispose(); $bitmap.Dispose()
+              $file = Get-Item $out
+              Write-Host "screenshot $scene ${width}x${height} $($file.Length) bytes"
+              if ($file.Length -lt 20000) { throw "screenshot $scene suspiciously small" }
+            } finally {
+              if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+              Start-Sleep -Milliseconds 500
+            }
+          }
+
       - name: Checksums
         run: |
           $lines = Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
@@ -192,10 +247,16 @@ jobs:
         with:
           name: windbro-windows-x64
           path: |
-            dist/Badban-2.0.0-beta.6-setup-x64.exe
-            dist/Badban-2.0.0-beta.6-portable-x64.zip
+            dist/Badban-2.0.0-beta.7-setup-x64.exe
+            dist/Badban-2.0.0-beta.7-portable-x64.zip
             dist/SHA256SUMS
             dist/gui-screenshot.png
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: badban-windows-screenshots
+          path: dist/screenshots/badban-windows-*.png
           if-no-files-found: error
 
   release:

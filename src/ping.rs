@@ -11,7 +11,9 @@ use tokio_rustls::TlsConnector;
 const PING_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_PARALLEL: usize = 24;
 
-fn tls_connector() -> Option<TlsConnector> {
+/// Shared verified-TLS connector (webpki roots), also used by the
+/// helper's proxy probe so both verify certificates identically.
+pub(crate) fn tls_connector() -> Option<TlsConnector> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };

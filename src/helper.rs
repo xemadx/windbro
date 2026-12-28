@@ -5,6 +5,15 @@
 //! hashes before every launch, keeps the credential-bearing config in a
 //! random-named file inside a protected directory only until the engine has
 //! started, and restarts the engine if it dies.
+//!
+//! Stability contract (beta.7): the first host whose launch + probe
+//! succeeds is pinned for the whole session — hostname *and* resolved
+//! IP. The watchdog (see `watchdog`) probes through that same pinned
+//! host, updates the displayed public IP if the server rotates it, and
+//! reconnects only to that same host with bounded backoff when the
+//! connection is truly lost. Nothing ever rotates hosts mid-session,
+//! and a manual disconnect (generation bump) always wins over any
+//! in-flight launch, probe, or backoff sleep.
 
 use crate::config::{ConfigOptions, ResolvedHost, build_config};
 use crate::error::{Error, Result};
@@ -14,8 +23,9 @@ use crate::ipc::{
 };
 use crate::models::ProxyCreds;
 use crate::redact::redact_line;
-use crate::state::ConnectionState;
+use crate::state::{ConnectionEvent, ConnectionState};
 use crate::validation::validate_proxy_hostname;
+use crate::watchdog::{ProbeOutcome, Watchdog};
 use sha2::{Digest as _, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, ToSocketAddrs};
@@ -55,7 +65,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 fn verify_file(path: &Path, expected_sha256: &str, label: &str) -> Result<()> {
     let actual = sha256_file(path)?;
     if actual != expected_sha256 {
-        return Err(Error::Engine(format!(
+        return Err(Error::Fatal(format!(
             "{label} integrity check failed (expected {expected_sha256}, got {actual}); reinstall WindBro"
         )));
     }
@@ -91,70 +101,176 @@ pub fn resolve_host(hostname: &str) -> Result<ResolvedHost> {
     })
 }
 
-fn percent_encode(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(char::from(byte));
-            }
-            _ => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "%{byte:02X}");
+/// Probe endpoints tried in order. Two independent services so one
+/// endpoint's outage cannot make a healthy tunnel look dead (the
+/// watchdog requires repeated failures, and each probe only fails
+/// when *both* endpoints are unreachable through the proxy).
+const PROBE_ENDPOINTS: [&str; 2] = ["api.ipify.org", "checkip.amazonaws.com"];
+
+/// Probes the real proxy path through the session's one pinned host
+/// and returns the public IP seen through it. This is what turns
+/// `Connecting` into `Connected`, and what the watchdog repeats.
+///
+/// The TCP connection goes to the pinned IP (never a fresh DNS lookup,
+/// which could land on a different server with a different exit IP);
+/// TLS still verifies against the hostname. The probe is a single new
+/// CONNECT, exactly like one app flow: it does not touch the TUN,
+/// existing connections, or the pinned host choice.
+pub async fn probe_public_ip(host: &ResolvedHost, creds: &ProxyCreds) -> Result<Option<String>> {
+    let hostname = validate_proxy_hostname(&host.hostname)?;
+    let pinned = ResolvedHost {
+        hostname,
+        address: host.address,
+    };
+    let mut last_error: Option<Error> = None;
+    for endpoint in PROBE_ENDPOINTS {
+        match tokio::time::timeout(
+            crate::watchdog::PROBE_TIMEOUT,
+            probe_endpoint(&pinned, creds, endpoint),
+        )
+        .await
+        {
+            Ok(Ok(ip)) => return Ok(ip),
+            Ok(Err(error)) => last_error = Some(error),
+            Err(_) => {
+                last_error = Some(Error::Engine(format!(
+                    "proxy probe to {endpoint} timed out"
+                )));
             }
         }
     }
-    out
+    Err(last_error.unwrap_or_else(|| Error::Engine("proxy probe failed".into())))
 }
 
-/// Probes the real proxy path and returns the public IP seen through it.
-/// This is what turns `Connecting` into `Connected`.
-pub async fn probe_public_ip(hostname: &str, creds: &ProxyCreds) -> Result<Option<String>> {
-    let hostname = validate_proxy_hostname(hostname)?;
-    let proxy_url = format!(
-        "https://{}:{}@{}:443",
-        percent_encode(&creds.username),
-        percent_encode(&creds.password),
-        hostname
-    );
-    let proxy = reqwest::Proxy::https(&proxy_url)
-        .map_err(|e| Error::Engine(format!("could not build probe proxy: {e}")))?;
-    let client = reqwest::Client::builder()
-        .proxy(proxy)
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| Error::Engine(format!("could not build probe client: {e}")))?;
-    let response = client
-        .get("https://api.ipify.org?format=json")
-        .send()
+async fn probe_endpoint(
+    host: &ResolvedHost,
+    creds: &ProxyCreds,
+    endpoint: &str,
+) -> Result<Option<String>> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let connector = crate::ping::tls_connector()
+        .ok_or_else(|| Error::Engine("could not build probe TLS connector".into()))?;
+    let proxy_name = rustls::pki_types::ServerName::try_from(host.hostname.clone())
+        .map_err(|_| Error::Validation("invalid proxy hostname".into()))?;
+    let stream = tokio::net::TcpStream::connect((host.address, 443))
         .await
-        .map_err(|e| Error::Engine(format!("proxy probe failed: {e}")))?;
-    if !response.status().is_success() {
+        .map_err(|e| Error::Engine(format!("proxy probe connect failed: {e}")))?;
+    let _ = stream.set_nodelay(true);
+    let mut tls = connector
+        .connect(proxy_name, stream)
+        .await
+        .map_err(|e| Error::Engine(format!("proxy probe TLS failed: {e}")))?;
+
+    let request = crate::watchdog::connect_request(endpoint, &creds.username, &creds.password);
+    tls.write_all(request.as_bytes())
+        .await
+        .map_err(|e| Error::Engine(format!("proxy probe CONNECT write failed: {e}")))?;
+    tls.flush()
+        .await
+        .map_err(|e| Error::Engine(format!("proxy probe CONNECT flush failed: {e}")))?;
+    let head = read_http_head(&mut tls).await?;
+    let status = crate::watchdog::parse_http_status(&head)
+        .ok_or_else(|| Error::Engine("proxy probe CONNECT response was not HTTP".into()))?;
+    if status != 200 {
         return Err(Error::Engine(format!(
-            "proxy probe returned HTTP {}",
-            response.status()
+            "proxy probe CONNECT returned HTTP {status}"
         )));
     }
-    let text = response
-        .text()
+
+    // Inside the CONNECT tunnel: verified TLS to the endpoint itself,
+    // so the reported IP is the real exit IP, not a proxy claim.
+    let endpoint_name = rustls::pki_types::ServerName::try_from(endpoint.to_owned())
+        .map_err(|_| Error::Validation("invalid probe endpoint".into()))?;
+    let mut inner = connector
+        .connect(endpoint_name, tls)
         .await
-        .map_err(|e| Error::Engine(format!("proxy probe read failed: {e}")))?;
-    if text.len() > 1024 {
-        return Err(Error::Engine("proxy probe response too large".into()));
+        .map_err(|e| Error::Engine(format!("probe endpoint TLS failed: {e}")))?;
+    let path = if endpoint == "api.ipify.org" {
+        "/?format=json"
+    } else {
+        "/"
+    };
+    let get = format!("GET {path} HTTP/1.1\r\nHost: {endpoint}\r\nConnection: close\r\n\r\n");
+    inner
+        .write_all(get.as_bytes())
+        .await
+        .map_err(|e| Error::Engine(format!("probe request write failed: {e}")))?;
+    inner
+        .flush()
+        .await
+        .map_err(|e| Error::Engine(format!("probe request flush failed: {e}")))?;
+    let mut response = Vec::new();
+    inner
+        .take(8192)
+        .read_to_end(&mut response)
+        .await
+        .map_err(|e| Error::Engine(format!("probe response read failed: {e}")))?;
+    let status = crate::watchdog::parse_http_status(&response)
+        .ok_or_else(|| Error::Engine("probe endpoint response was not HTTP".into()))?;
+    if status != 200 {
+        return Err(Error::Engine(format!(
+            "probe endpoint returned HTTP {status}"
+        )));
     }
-    let parsed: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| Error::json("parse probe response", e))?;
-    let ip = parsed
-        .get("ip")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|s| s.parse::<IpAddr>().ok())
-        .map(|ip| ip.to_string());
-    Ok(ip)
+    let body_start = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .map_or(response.len(), |pos| pos + 4);
+    let body = String::from_utf8_lossy(&response[body_start..]);
+    // A 200 without a parseable IP still proves the proxy path works;
+    // the caller keeps the previously displayed IP in that case.
+    Ok(crate::watchdog::parse_ip_body(&body))
+}
+
+/// Reads one HTTP response head (up to the blank line), capped.
+/// Any bytes past the head are an error: after a CONNECT 200 the next
+/// bytes must be the endpoint's TLS ServerHello, which we have not
+/// asked for yet, so a proxy sending more is not speaking the protocol
+/// we verified.
+async fn read_http_head<S>(stream: &mut S) -> Result<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt as _;
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0_u8; 1024];
+    loop {
+        if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+            if buffer.len() > pos + 4 {
+                return Err(Error::Engine(
+                    "proxy probe CONNECT sent unexpected extra bytes".into(),
+                ));
+            }
+            return Ok(buffer);
+        }
+        if buffer.len() > 8192 {
+            return Err(Error::Engine("proxy probe response head too large".into()));
+        }
+        let read = stream
+            .read(&mut chunk)
+            .await
+            .map_err(|e| Error::Engine(format!("proxy probe read failed: {e}")))?;
+        if read == 0 {
+            return Err(Error::Engine(
+                "proxy probe connection closed before answering".into(),
+            ));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
 }
 
 struct Target {
+    /// Establishment-time candidates, best first. Once one host's
+    /// launch + probe succeeds this collapses to that single hostname
+    /// and `pinned` is set; from then on nothing rotates hosts.
     hostnames: Vec<String>,
+    /// The session's one fixed host (hostname + resolved IP), set on
+    /// the first successful probe and reused for every watchdog probe
+    /// and reconnect — never re-resolved, so a reconnect lands on the
+    /// exact same server and the exit IP stays as stable as the
+    /// server allows.
+    pinned: Option<ResolvedHost>,
     creds: ProxyCreds,
     allow_lan: bool,
     kill_switch: bool,
@@ -165,8 +281,13 @@ struct Inner {
     state: ConnectionState,
     label: Option<String>,
     child: Option<Child>,
+    /// Generation that launched `child`; a stale supervisor/connect
+    /// must never kill a newer session's engine.
+    child_generation: u64,
     job: Option<crate::platform::JobGuard>,
     kill_switch: Option<crate::platform::KillSwitchGuard>,
+    /// Generation the kill-switch guard belongs to (same reason).
+    kill_switch_generation: u64,
     target: Option<Target>,
     stopping: bool,
     generation: u64,
@@ -189,8 +310,10 @@ impl Helper {
                 state: ConnectionState::Disconnected,
                 label: None,
                 child: None,
+                child_generation: 0,
                 job: None,
                 kill_switch: None,
+                kill_switch_generation: 0,
                 target: None,
                 stopping: false,
                 generation: 0,
@@ -229,6 +352,7 @@ impl Helper {
                 label,
             } => self.connect(Target {
                 hostnames,
+                pinned: None,
                 creds,
                 allow_lan,
                 kill_switch,
@@ -263,16 +387,18 @@ impl Helper {
         }
 
         let label = target.label.clone();
-        {
+        let (generation, previous_generation) = {
             let mut inner = self.lock();
+            let previous_generation = inner.generation;
             inner.stopping = false;
             inner.generation += 1;
             inner.state = ConnectionState::Connecting;
             inner.label = Some(label);
             inner.restarts = 0;
             inner.target = Some(target);
-        }
-        self.stop_child();
+            (inner.generation, previous_generation)
+        };
+        self.stop_child_up_to(previous_generation);
         // Establishment-time fallback ONLY: hosts arrive ordered by a
         // real pre-connect ping (fastest first). The first host whose
         // launch + real proxy probe succeeds becomes the session's one
@@ -286,20 +412,28 @@ impl Helper {
             .map_or(0, |target| target.hostnames.len());
         let mut last_error: Option<Error> = None;
         for attempt in 0..attempts {
-            match self.launch_and_probe() {
+            match self.launch_and_probe(generation) {
                 Ok(()) => {
-                    self.spawn_supervisor();
+                    self.spawn_supervisor(generation);
                     return Ok(self.status());
                 }
                 Err(error) => {
+                    if !self.is_current(generation) {
+                        // Manual disconnect / newer connect won while we
+                        // were launching: do not rotate, do not mark
+                        // Failed, do not touch the newer session.
+                        return Err(error);
+                    }
                     last_error = Some(error);
-                    self.stop_child();
+                    self.stop_child_exact(generation);
                     if attempt + 1 < attempts {
                         // Rotate so the next launch tries the next host;
                         // a success leaves it first, fixed for restarts.
                         let mut inner = self.lock();
-                        if let Some(target) = inner.target.as_mut() {
-                            target.hostnames.rotate_left(1);
+                        if inner.generation == generation && !inner.stopping {
+                            if let Some(target) = inner.target.as_mut() {
+                                target.hostnames.rotate_left(1);
+                            }
                         }
                     }
                 }
@@ -307,26 +441,36 @@ impl Helper {
         }
         let error =
             last_error.unwrap_or_else(|| Error::Validation("no proxy host to connect to".into()));
-        let mut inner = self.lock();
-        inner.state = ConnectionState::Failed {
-            message: redact_line(&error.to_string(), &[]),
-        };
+        if self.is_current(generation) {
+            let mut inner = self.lock();
+            inner.state = ConnectionState::Failed {
+                message: redact_line(&error.to_string(), &[]),
+            };
+        }
         Err(error)
     }
 
     fn disconnect(&self) -> HelperStatus {
-        {
+        // Manual disconnect always wins: the generation bump makes
+        // every in-flight launch/probe/backoff of the old session
+        // abort, and the watchdog supervisor for it exits. Nothing
+        // reconnects after this.
+        let previous_generation = {
             let mut inner = self.lock();
+            let previous_generation = inner.generation;
             inner.stopping = true;
             inner.generation += 1;
             inner.target = None;
             inner.state = ConnectionState::Disconnected;
             inner.label = None;
-        }
-        self.stop_child();
+            previous_generation
+        };
+        self.stop_child_up_to(previous_generation);
         let mut inner = self.lock();
-        if let Some(guard) = inner.kill_switch.take() {
-            drop(guard); // kill-switch guard implements Drop on Windows
+        if inner.kill_switch_generation <= previous_generation {
+            if let Some(guard) = inner.kill_switch.take() {
+                drop(guard); // kill-switch guard implements Drop on Windows
+            }
         }
         drop(inner);
         crate::platform::flush_dns();
@@ -340,10 +484,24 @@ impl Helper {
         }
     }
 
-    fn stop_child(&self) {
+    /// Whether `generation` is still the live session (not manually
+    /// disconnected, not superseded by a newer connect).
+    fn is_current(&self, generation: u64) -> bool {
+        let inner = self.lock();
+        inner.generation == generation && !inner.stopping && inner.target.is_some()
+    }
+
+    /// Stops the engine only if it belongs to exactly `generation`.
+    /// A stale supervisor/connect cleaning up after itself must never
+    /// kill a newer session's engine.
+    fn stop_child_exact(&self, generation: u64) {
         let (child, job) = {
             let mut inner = self.lock();
-            (inner.child.take(), inner.job.take())
+            if inner.child_generation == generation {
+                (inner.child.take(), inner.job.take())
+            } else {
+                (None, None)
+            }
         };
         if let Some(mut child) = child {
             let _ = child.kill();
@@ -352,8 +510,52 @@ impl Helper {
         drop(job);
     }
 
-    fn launch_and_probe(&self) -> Result<()> {
-        let (hostname, creds, allow_lan, want_kill_switch) = {
+    /// Stops the engine if it belongs to `generation` or any older
+    /// session (manual disconnect / a newer connect taking over),
+    /// never a newer session's engine.
+    fn stop_child_up_to(&self, generation: u64) {
+        let (child, job) = {
+            let mut inner = self.lock();
+            if inner.child_generation <= generation {
+                (inner.child.take(), inner.job.take())
+            } else {
+                (None, None)
+            }
+        };
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        drop(job);
+    }
+
+    /// Sleeps in small steps so a manual disconnect / newer connect
+    /// interrupts a reconnect backoff promptly. Returns false when
+    /// the session is no longer current.
+    fn sleep_while_current(&self, generation: u64, delay: Duration) -> bool {
+        let deadline = Instant::now() + delay;
+        loop {
+            if !self.is_current(generation) {
+                return false;
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return true;
+            }
+            std::thread::sleep(remaining.min(Duration::from_millis(100)));
+        }
+    }
+
+    /// Launches the engine against the session's pinned host (or, only
+    /// while first connecting, the current establishment candidate)
+    /// and proves the proxy path with a real probe. Aborts without
+    /// side effects when the session was manually disconnected or
+    /// superseded while launching.
+    fn launch_and_probe(&self, generation: u64) -> Result<()> {
+        if !self.is_current(generation) {
+            return Err(Error::Helper("connection superseded".into()));
+        }
+        let (pinned, hostname, creds, allow_lan, want_kill_switch) = {
             let inner = self.lock();
             let target = inner
                 .target
@@ -365,6 +567,7 @@ impl Helper {
                 .ok_or_else(|| Error::Validation("no proxy host".into()))?
                 .clone();
             (
+                target.pinned.clone(),
                 hostname,
                 target.creds.clone(),
                 target.allow_lan,
@@ -380,21 +583,48 @@ impl Helper {
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| Error::io("create protected data directory", e))?;
 
+        if !self.is_current(generation) {
+            return Err(Error::Helper("connection superseded".into()));
+        }
         // Kill switch first: if the engine then fails, traffic stays blocked
         // rather than leaking, until the user disconnects.
         if want_kill_switch {
             let already = self.lock().kill_switch.is_some();
-            if !already {
+            if already {
+                // Reused across a reconnect: it belongs to this session now.
+                self.lock().kill_switch_generation = generation;
+            } else {
                 let guard =
                     crate::platform::KillSwitchGuard::apply(&engine_exe, &app_exe, allow_lan)?;
-                self.lock().kill_switch = guard;
+                let mut inner = self.lock();
+                if inner.generation != generation || inner.stopping {
+                    drop(inner);
+                    drop(guard);
+                    return Err(Error::Helper("connection superseded".into()));
+                }
+                inner.kill_switch = guard;
+                inner.kill_switch_generation = generation;
             }
         } else {
-            let guard = self.lock().kill_switch.take();
+            let guard = {
+                let mut inner = self.lock();
+                if inner.kill_switch_generation <= generation {
+                    inner.kill_switch.take()
+                } else {
+                    None
+                }
+            };
             drop(guard); // kill-switch guard implements Drop on Windows
         }
 
-        let resolved = resolve_host(&hostname)?;
+        // Pinned host: reuse the exact resolved IP for every reconnect.
+        // Re-resolving could land on a different server behind the same
+        // hostname and change the exit IP — exactly what must not
+        // happen mid-session. Only establishment resolves, once.
+        let resolved = match pinned {
+            Some(pinned) => pinned,
+            None => resolve_host(&hostname)?,
+        };
         let config = build_config(
             &resolved,
             &creds,
@@ -428,7 +658,7 @@ impl Helper {
             .map_err(|e| Error::io("run sing-box check", e))?;
         if !check.status.success() {
             let detail = String::from_utf8_lossy(&check.stderr);
-            return Err(Error::Engine(format!(
+            return Err(Error::Fatal(format!(
                 "sing-box config check failed: {}",
                 redact_line(detail.trim(), &[creds.password.as_str(), &creds.username])
             )));
@@ -508,68 +738,231 @@ impl Helper {
         // The engine has read its config; the credential-bearing file goes.
         drop(config_guard);
 
+        if !self.is_current(generation) {
+            // Disconnected/superseded while the engine was starting:
+            // this engine must not become a zombie tunnel.
+            let _ = child.kill();
+            let _ = child.wait();
+            drop(job);
+            return Err(Error::Helper("connection superseded".into()));
+        }
         {
             let mut inner = self.lock();
             inner.child = Some(child);
+            inner.child_generation = generation;
             inner.job = job;
         }
 
-        // Probe through the same fixed host the engine uses, so the
-        // reported public IP is the session's real exit IP.
-        let public_ip = self.runtime.block_on(probe_public_ip(&hostname, &creds))?;
+        // Probe through the same pinned host (same IP) the engine
+        // uses, so the reported public IP is the session's real exit
+        // IP and a dead pinned server is actually detected.
+        let public_ip = match self.runtime.block_on(probe_public_ip(&resolved, &creds)) {
+            Ok(public_ip) => public_ip,
+            Err(error) => {
+                self.stop_child_exact(generation);
+                return Err(error);
+            }
+        };
         let mut inner = self.lock();
+        if inner.generation != generation || inner.stopping || inner.target.is_none() {
+            drop(inner);
+            self.stop_child_exact(generation);
+            return Err(Error::Helper("connection superseded".into()));
+        }
+        // First success pins the host for the whole session and drops
+        // every establishment fallback: reconnects and watchdog probes
+        // use this exact hostname + IP, never another host.
+        if let Some(target) = inner.target.as_mut() {
+            target.pinned = Some(resolved);
+            target.hostnames = vec![hostname];
+        }
         inner.state = ConnectionState::Connected { public_ip };
         Ok(())
     }
 
-    fn spawn_supervisor(&self) {
+    /// Supervisor + watchdog for one session generation.
+    ///
+    /// Two independent death signals, because each alone misses a
+    /// real failure mode:
+    /// - the sing-box process exits (checked every 250ms);
+    /// - the process lives but the proxy path is dead — server
+    ///   dropped the session, network changed, host stopped
+    ///   answering. Only the periodic probe through the pinned host
+    ///   sees this; without it the UI showed a fake "Connected"
+    ///   forever (the beta.6 bug).
+    ///
+    /// A successful probe with a new public IP only updates the
+    /// displayed IP. A declared loss reconnects to the same pinned
+    /// host with bounded backoff. Manual disconnect bumps the
+    /// generation and this thread exits without reconnecting.
+    fn spawn_supervisor(&self, generation: u64) {
         let helper = self.clone();
-        let generation = self.lock().generation;
         std::thread::spawn(move || {
+            let initial_ip = match &helper.lock().state {
+                ConnectionState::Connected { public_ip } => public_ip.clone(),
+                _ => None,
+            };
+            let mut watchdog = Watchdog::new(initial_ip);
+            let mut next_probe = Instant::now() + crate::watchdog::PROBE_INTERVAL;
             loop {
-                std::thread::sleep(Duration::from_millis(500));
-                let (stopping, current_generation, child_alive) = {
+                std::thread::sleep(Duration::from_millis(250));
+                let (state, child_alive) = {
                     let mut inner = helper.lock();
-                    if inner.generation != generation || inner.stopping {
+                    if inner.generation != generation || inner.stopping || inner.target.is_none() {
+                        watchdog.disarm();
                         return;
                     }
-                    let alive = inner
-                        .child
-                        .as_mut()
-                        .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-                    (inner.stopping, inner.generation, alive)
+                    let alive = inner.child_generation == generation
+                        && inner
+                            .child
+                            .as_mut()
+                            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+                    (inner.state.clone(), alive)
                 };
-                if stopping || current_generation != generation {
+                if matches!(
+                    state,
+                    ConnectionState::Disconnected | ConnectionState::Failed { .. }
+                ) {
                     return;
                 }
-                if child_alive {
+                if !child_alive {
+                    // Engine died. The kill switch (when enabled)
+                    // keeps traffic blocked while we reconnect to the
+                    // same pinned host; without it this window can
+                    // leak, which the UI and README state plainly.
+                    if !helper.reconnect(generation, &mut watchdog, "the tunnel engine stopped") {
+                        return;
+                    }
+                    next_probe = Instant::now() + crate::watchdog::PROBE_INTERVAL;
                     continue;
                 }
-                // Engine died. The kill switch (when enabled) keeps traffic
-                // blocked while we restart; without it this window can leak,
-                // which the UI and README state plainly.
-                {
-                    let mut inner = helper.lock();
-                    if inner.target.is_none() {
-                        return;
-                    }
-                    inner.state = ConnectionState::Reconnecting;
-                    inner.restarts += 1;
-                    if inner.restarts > 5 {
-                        inner.state = ConnectionState::Failed {
-                            message: "tunnel engine keeps stopping".into(),
-                        };
-                        return;
-                    }
+                if !state.is_connected() || Instant::now() < next_probe {
+                    continue;
                 }
-                helper.stop_child();
-                std::thread::sleep(Duration::from_millis(250));
-                if helper.launch_and_probe().is_err() {
-                    helper.stop_child();
-                    std::thread::sleep(Duration::from_secs(2));
+                // Watchdog probe through the pinned host. One small
+                // new CONNECT; the tunnel and open flows are untouched.
+                let probe_target = {
+                    let inner = helper.lock();
+                    inner.target.as_ref().and_then(|target| {
+                        target
+                            .pinned
+                            .clone()
+                            .map(|pinned| (pinned, target.creds.clone()))
+                    })
+                };
+                let Some((pinned, creds)) = probe_target else {
+                    next_probe = Instant::now() + crate::watchdog::PROBE_INTERVAL;
+                    continue;
+                };
+                let result = helper.runtime.block_on(probe_public_ip(&pinned, &creds));
+                if !helper.is_current(generation) {
+                    watchdog.disarm();
+                    return;
+                }
+                match result {
+                    Ok(public_ip) => {
+                        if watchdog.on_probe_success(public_ip.as_deref())
+                            == (ProbeOutcome::Healthy { ip_changed: true })
+                        {
+                            // Server-side IP rotation: refresh the
+                            // displayed IP only — no restart, no host
+                            // change, open connections untouched.
+                            let mut inner = helper.lock();
+                            if inner.generation == generation && !inner.stopping {
+                                let state = inner.state.clone();
+                                inner.state =
+                                    state.transition(ConnectionEvent::ProbeSucceeded { public_ip });
+                            }
+                        }
+                        next_probe = Instant::now() + watchdog.next_probe_delay();
+                    }
+                    Err(_) => match watchdog.on_probe_failure() {
+                        ProbeOutcome::Dead => {
+                            if !helper.reconnect(
+                                generation,
+                                &mut watchdog,
+                                "the proxy stopped answering",
+                            ) {
+                                return;
+                            }
+                            next_probe = Instant::now() + crate::watchdog::PROBE_INTERVAL;
+                        }
+                        _ => {
+                            next_probe = Instant::now() + watchdog.next_probe_delay();
+                        }
+                    },
                 }
             }
         });
+    }
+
+    /// Reconnects to the same pinned host with bounded backoff.
+    /// Returns true when reconnected (supervisor keeps watching),
+    /// false when superseded/manually disconnected or the bounded
+    /// attempt budget ran out (state is then an honest `Failed`,
+    /// never a fake `Connected`).
+    fn reconnect(&self, generation: u64, watchdog: &mut Watchdog, reason: &str) -> bool {
+        {
+            let mut inner = self.lock();
+            if inner.generation != generation || inner.stopping || inner.target.is_none() {
+                watchdog.disarm();
+                return false;
+            }
+            let state = inner.state.clone();
+            inner.state = match state {
+                ConnectionState::Connected { .. } => {
+                    state.transition(ConnectionEvent::ConnectionLost)
+                }
+                _ => ConnectionState::Reconnecting,
+            };
+            inner.restarts = inner.restarts.saturating_add(1);
+        }
+        self.stop_child_exact(generation);
+        loop {
+            let Some(backoff) = watchdog.register_reconnect_attempt() else {
+                if self.is_current(generation) {
+                    let mut inner = self.lock();
+                    inner.state = ConnectionState::Failed {
+                        message: format!(
+                            "connection lost ({reason}); reconnecting to the same server failed after {} attempts — press connect to try again",
+                            crate::watchdog::MAX_RECONNECT_ATTEMPTS
+                        ),
+                    };
+                }
+                self.stop_child_exact(generation);
+                return false;
+            };
+            if !self.sleep_while_current(generation, backoff) {
+                watchdog.disarm();
+                return false;
+            }
+            match self.launch_and_probe(generation) {
+                Ok(()) => {
+                    let public_ip = match &self.lock().state {
+                        ConnectionState::Connected { public_ip } => public_ip.clone(),
+                        _ => None,
+                    };
+                    watchdog.on_reconnected(public_ip);
+                    return true;
+                }
+                Err(error) => {
+                    if !self.is_current(generation) {
+                        watchdog.disarm();
+                        return false;
+                    }
+                    self.stop_child_exact(generation);
+                    if error.is_fatal() {
+                        let mut inner = self.lock();
+                        inner.state = ConnectionState::Failed {
+                            message: redact_line(&error.to_string(), &[]),
+                        };
+                        return false;
+                    }
+                    // State stays Reconnecting while attempts remain:
+                    // the UI shows the spinner, not a fake Connected.
+                }
+            }
+        }
     }
 }
 

@@ -31,6 +31,16 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("--demo") => {
+            // CI screenshot scenes (fake data, no network/credentials).
+            // Only compiled with the `demo` feature, never in releases.
+            #[cfg(all(feature = "demo", feature = "gui"))]
+            {
+                let scene = args.get(2).map_or("login", String::as_str).to_owned();
+                windbro::ui::launch_demo(scene);
+            }
+            ExitCode::SUCCESS
+        }
         Some("--helper") => {
             let Some(pipe_name) = args.get(2) else {
                 eprintln!("usage: Badban --helper <pipe-name>");

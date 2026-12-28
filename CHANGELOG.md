@@ -1,5 +1,37 @@
 # Changelog
 
+## 2.0.0-beta.7 — connection watchdog, pinned host, honest status
+
+- **No more fake "Connected".** beta.6 only checked that the sing-box
+  process was alive; if the proxy dropped the session or the network
+  changed, the engine stayed up and the app kept showing Connected
+  while nothing flowed. A watchdog now probes through the session's
+  pinned host every 20s (one small CONNECT, open connections
+  untouched). Three consecutive failures — or the engine dying —
+  flip the UI to an animated "Reconnecting…" and reconnect
+  automatically to the *same* host with bounded backoff
+  (1s→30s cap, 10 attempts, then an honest failure). Pressing the
+  power button during reconnect disconnects for real; a manual
+  disconnect never auto-reconnects.
+- **One pinned host, pinned IP.** The first host that connects is
+  fixed for the whole session — hostname *and* resolved IP.
+  Reconnects and watchdog probes reuse that exact server instead of
+  re-resolving DNS (which could land on a different server and
+  change the exit IP). Establishment fallbacks are dropped after
+  the first success; nothing rotates mid-session (still no urltest).
+- **Exit IP stays honest.** If Windscribe rotates the egress IP
+  server-side, the watchdog probe sees it and the displayed IP
+  updates in place — no restart. Client-side pinning cannot stop a
+  server that assigns a different egress IP per connection; that
+  part is Windscribe's, and the app now says so instead of hiding it.
+- **TCP keepalive 30s/15s** on the proxy outbound (sing-box default
+  is 5m/75s): idle CONNECT streams keep their NAT mapping instead of
+  being silently dropped, and dead peers are detected quickly.
+- The probe itself is now a direct CONNECT+TLS to the pinned IP
+  (certificate still verified against the hostname) with two
+  independent IP endpoints, so one endpoint's outage cannot make a
+  healthy tunnel look dead.
+
 ## 2.0.0-beta.6 — stable exit IP, faster upload, live speed
 
 - **No more urltest.** beta.5 (like the Python original) probed hosts

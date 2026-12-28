@@ -21,6 +21,7 @@ pub mod state;
 pub mod storage;
 pub mod traffic;
 pub mod validation;
+pub mod watchdog;
 
 #[cfg(feature = "gui")]
 pub mod ui;
@@ -73,12 +74,31 @@ pub fn self_test() -> error::Result<String> {
     if text.contains("process_name")
         || text.contains("\"type\": \"mixed\"")
         || text.contains("urltest")
+        || !text.contains("tcp_keep_alive")
     {
         return Err(error::Error::Validation(
             "config contains a forbidden inbound or rule".into(),
         ));
     }
     lines.push("sing-box config invariants: ok".into());
+
+    // Watchdog invariants: bounded backoff, death only after repeated
+    // failures, manual disconnect disarms.
+    if watchdog::reconnect_backoff(100) != watchdog::MAX_BACKOFF
+        || watchdog::FAILURES_BEFORE_RECONNECT < 2
+    {
+        return Err(error::Error::Validation(
+            "watchdog bounds are broken".into(),
+        ));
+    }
+    let mut wd = watchdog::Watchdog::new(None);
+    wd.disarm();
+    if wd.register_reconnect_attempt().is_some() {
+        return Err(error::Error::Validation(
+            "disarmed watchdog would reconnect".into(),
+        ));
+    }
+    lines.push("watchdog invariants: ok".into());
 
     // Engine files, when present next to the executable.
     let dir = helper::engine_dir();

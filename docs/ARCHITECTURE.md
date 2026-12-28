@@ -13,7 +13,11 @@
 │ Re-validates hostnames/creds · verifies engine hashes · kill switch ·    │
 │ writes config to a protected random file, deletes it after engine start ·│
 │ supervises sing-box (Job Object kill-on-close, restart on crash) ·        │
-│ probes the real proxy path before reporting Connected                     │
+│ probes the real proxy path before reporting Connected · watchdog probes  │
+│ the pinned host every 20s, refreshes the displayed exit IP on server-    │
+│ side rotation, and reconnects to the same pinned host (bounded backoff)  │
+│ when the path is truly dead — never a fake Connected, and a manual       │
+│ disconnect (generation bump) always wins over reconnect                  │
 └──────────────────────────────┬────────────────────────────────────────────┘
                                ▼
                     sing-box 1.14.11 TUN (Wintun)

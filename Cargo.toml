@@ -1,6 +1,6 @@
 [package]
 name = "windbro"
-version = "2.0.0-beta.6"
+version = "2.0.0-beta.7"
 edition = "2024"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
@@ -19,6 +19,9 @@ path = "src/main.rs"
 [features]
 default = ["gui"]
 gui = ["dep:dioxus"]
+# Screenshot/demo scenes with fake data for CI. Never in release
+# builds: the shipped installer/portable are built without it.
+demo = []
 
 [dependencies]
 base64 = "=0.23.1"

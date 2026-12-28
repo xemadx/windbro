@@ -34,6 +34,11 @@ pub enum Error {
     /// Tunnel engine failure.
     #[error("tunnel engine error: {0}")]
     Engine(String),
+    /// Non-transient failure (engine integrity / config check):
+    /// reconnecting to the same host cannot fix it, so the watchdog
+    /// must fail honestly instead of retrying.
+    #[error("tunnel engine error: {0}")]
+    Fatal(String),
     /// I/O failure with context.
     #[error("{context}: {source}")]
     Io {
@@ -55,6 +60,12 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether retrying the same connection cannot possibly help.
+    #[must_use]
+    pub const fn is_fatal(&self) -> bool {
+        matches!(self, Self::Fatal(_))
+    }
+
     /// Builds an I/O error with context.
     #[must_use]
     pub fn io(context: impl Into<String>, source: std::io::Error) -> Self {

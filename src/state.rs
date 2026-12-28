@@ -37,6 +37,9 @@ pub enum ConnectionEvent {
     },
     /// Engine process exited unexpectedly.
     EngineDied,
+    /// Watchdog declared the connection lost (repeated probe failures
+    /// through the pinned host) while the engine was still running.
+    ConnectionLost,
     /// User asked to disconnect.
     DisconnectRequested,
     /// Something failed.
@@ -57,7 +60,18 @@ impl ConnectionState {
                 Self::Connecting | Self::Reconnecting,
                 ConnectionEvent::ProbeSucceeded { public_ip },
             ) => Self::Connected { public_ip },
-            (Self::Connected { .. }, ConnectionEvent::EngineDied) => Self::Reconnecting,
+            // Watchdog probe while connected: same state, refreshed
+            // public IP (server-side rotation). A probe that could not
+            // report an IP keeps the previously displayed one.
+            (Self::Connected { public_ip: old }, ConnectionEvent::ProbeSucceeded { public_ip }) => {
+                Self::Connected {
+                    public_ip: public_ip.or(old),
+                }
+            }
+            (
+                Self::Connected { .. },
+                ConnectionEvent::EngineDied | ConnectionEvent::ConnectionLost,
+            ) => Self::Reconnecting,
             (_, ConnectionEvent::DisconnectRequested) => Self::Disconnected,
             (Self::Connecting | Self::Reconnecting, ConnectionEvent::Failed(message)) => {
                 Self::Failed { message }
@@ -103,6 +117,42 @@ mod tests {
             ConnectionState::Connected { public_ip: None }.transition(ConnectionEvent::EngineDied);
         assert_eq!(s, ConnectionState::Reconnecting);
         let s = s.transition(ConnectionEvent::DisconnectRequested);
+        assert_eq!(s, ConnectionState::Disconnected);
+    }
+
+    #[test]
+    fn watchdog_ip_update_and_connection_lost() {
+        // IP rotation seen by the watchdog updates the display in place.
+        let s = ConnectionState::Connected {
+            public_ip: Some("203.0.113.7".into()),
+        }
+        .transition(ConnectionEvent::ProbeSucceeded {
+            public_ip: Some("203.0.113.9".into()),
+        });
+        assert_eq!(
+            s,
+            ConnectionState::Connected {
+                public_ip: Some("203.0.113.9".into())
+            }
+        );
+        // A probe without an IP never blanks the displayed one.
+        let s = s.transition(ConnectionEvent::ProbeSucceeded { public_ip: None });
+        assert_eq!(
+            s,
+            ConnectionState::Connected {
+                public_ip: Some("203.0.113.9".into())
+            }
+        );
+        // Repeated probe failures: no more fake Connected.
+        let s = s.transition(ConnectionEvent::ConnectionLost);
+        assert_eq!(s, ConnectionState::Reconnecting);
+        // Manual disconnect during reconnect always wins.
+        let s = s.transition(ConnectionEvent::DisconnectRequested);
+        assert_eq!(s, ConnectionState::Disconnected);
+        // A stray probe success after manual disconnect cannot fake it.
+        let s = s.transition(ConnectionEvent::ProbeSucceeded {
+            public_ip: Some("203.0.113.9".into()),
+        });
         assert_eq!(s, ConnectionState::Disconnected);
     }
 
