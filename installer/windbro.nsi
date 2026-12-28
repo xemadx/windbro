@@ -12,8 +12,8 @@ SetCompressor /SOLID lzma
   !define OUT_FILE "WindBro-setup-x64.exe"
 !endif
 
-!define APP_NAME "WindBro"
-!define APP_VERSION "2.0.0-beta.3"
+!define APP_NAME "Badban"
+!define APP_VERSION "2.0.0-beta.4"
 !define APP_PUBLISHER "WindBro contributors"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\WindBro"
 
@@ -25,11 +25,13 @@ ShowInstDetails show
 ShowUninstDetails show
 
 !include "MUI2.nsh"
+!define MUI_ICON "badban.ico"
+!define MUI_UNICON "badban.ico"
 !define MUI_ABORTWARNING
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_DIRECTORY
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_RUN "$INSTDIR\WindBro.exe"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\Badban.exe"
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
@@ -47,15 +49,15 @@ Function .onInit
     ReadRegStr $0 HKCU "Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}" "pv"
   ${EndIf}
   ${If} $0 == ""
-    MessageBox MB_OK|MB_ICONEXCLAMATION "Microsoft Edge WebView2 Runtime was not found.$\r$\n$\r$\nWindBro needs it for its interface. Install it from Microsoft (search: WebView2 Evergreen Bootstrapper), then run this installer again." /SD IDOK
+    MessageBox MB_OK|MB_ICONEXCLAMATION "Microsoft Edge WebView2 Runtime was not found.$\r$\n$\r$\nBadban needs it for its interface. Install it from Microsoft (search: WebView2 Evergreen Bootstrapper), then run this installer again." /SD IDOK
   ${EndIf}
 FunctionEnd
 
-Section "WindBro" SecMain
+Section "Badban" SecMain
   SetRegView 64
   SetShellVarContext all
   SetOutPath "$INSTDIR"
-  File "${STAGE_DIR}\WindBro.exe"
+  File "${STAGE_DIR}\Badban.exe"
   File "${STAGE_DIR}\README.md"
   File "${STAGE_DIR}\THIRD-PARTY-NOTICES.md"
   File "${STAGE_DIR}\CHANGELOG.md"
@@ -74,10 +76,12 @@ Section "WindBro" SecMain
   nsExec::ExecToLog 'icacls "$COMMONAPPDATA\WindBro" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" "Users:(OI)(CI)RX"'
   Pop $0
 
-  CreateShortcut "$DESKTOP\WindBro.lnk" "$INSTDIR\WindBro.exe"
-  CreateDirectory "$SMPROGRAMS\WindBro"
-  CreateShortcut "$SMPROGRAMS\WindBro\WindBro.lnk" "$INSTDIR\WindBro.exe"
-  CreateShortcut "$SMPROGRAMS\WindBro\Uninstall WindBro.lnk" "$INSTDIR\uninstall.exe"
+  Delete "$DESKTOP\Badban.lnk"
+  Delete "$DESKTOP\WindBro.lnk"
+  CreateShortcut "$DESKTOP\Badban.lnk" "$INSTDIR\Badban.exe"
+  CreateDirectory "$SMPROGRAMS\Badban"
+  CreateShortcut "$SMPROGRAMS\Badban\Badban.lnk" "$INSTDIR\Badban.exe"
+  CreateShortcut "$SMPROGRAMS\Badban\Uninstall Badban.lnk" "$INSTDIR\uninstall.exe"
 
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
@@ -94,16 +98,17 @@ Section "Uninstall"
   SetRegView 64
   SetShellVarContext all
   ; Stop the app/helper/engine if they are running.
-  nsExec::ExecToLog 'taskkill /F /IM WindBro.exe'
+  nsExec::ExecToLog 'taskkill /F /IM Badban.exe'
   Pop $0
   nsExec::ExecToLog 'taskkill /F /IM sing-box.exe'
   Pop $0
   Sleep 500
 
+  Delete "$DESKTOP\Badban.lnk"
   Delete "$DESKTOP\WindBro.lnk"
-  Delete "$SMPROGRAMS\WindBro\WindBro.lnk"
-  Delete "$SMPROGRAMS\WindBro\Uninstall WindBro.lnk"
-  RMDir "$SMPROGRAMS\WindBro"
+  Delete "$SMPROGRAMS\Badban\Badban.lnk"
+  Delete "$SMPROGRAMS\Badban\Uninstall Badban.lnk"
+  RMDir "$SMPROGRAMS\Badban"
 
   Delete "$INSTDIR\engine\sing-box.exe"
   Delete "$INSTDIR\engine\libcronet.dll"
@@ -111,6 +116,7 @@ Section "Uninstall"
   Delete "$INSTDIR\engine\LICENSE-sing-box"
   Delete "$INSTDIR\engine\LICENSE-wintun"
   RMDir "$INSTDIR\engine"
+  Delete "$INSTDIR\Badban.exe"
   Delete "$INSTDIR\WindBro.exe"
   Delete "$INSTDIR\README.md"
   Delete "$INSTDIR\THIRD-PARTY-NOTICES.md"

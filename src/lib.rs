@@ -32,7 +32,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub fn self_test() -> error::Result<String> {
     use std::path::PathBuf;
     let mut lines: Vec<String> = Vec::new();
-    lines.push(format!("WindBro {VERSION}"));
+    lines.push(format!("Badban {VERSION}"));
     lines.push(format!("sing-box {}", ipc::SING_BOX_VERSION));
 
     // Flag assets.

@@ -1,10 +1,12 @@
-# WindBro برای ویندوز — نسخهٔ Rust
+# Badban (بادبان) برای ویندوز — نسخهٔ Rust
+
+<p align="center"><img src="docs/logo.png" alt="Badban logo" width="160"></p>
 
 <p align="center">
-  <img src="docs/screenshot.png" alt="صفحهٔ ورود WindBro" width="420">
+  <img src="docs/screenshot.png" alt="صفحهٔ ورود Badban" width="420">
 </p>
 
-WindBro یک کلاینت **غیررسمی** برای Windscribe روی ویندوز است که از اول با
+Badban (نام قبلی: WindBro) یک کلاینت **غیررسمی** برای Windscribe روی ویندوز است که از اول با
 **Rust** بازنویسی شده؛ هم کد برنامه و هم رابط کاربری (Dioxus Desktop +
 WebView2)، بدون هیچ جاوااسکریپت دست‌نویس. ترافیک کل سیستم با موتور
 sing-box از سرورهای پروکسی HTTPS واینداسکرایب روی پورت ۴۴۳ رد می‌شود؛

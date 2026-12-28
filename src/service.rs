@@ -224,7 +224,7 @@ impl Service {
     /// Writes a redacted diagnostics file and returns its path.
     pub fn export_diagnostics(&self, ui_log: &[String]) -> Result<String> {
         let mut lines: Vec<String> = vec![
-            format!("WindBro {}", crate::VERSION),
+            format!("Badban {}", crate::VERSION),
             format!("sing-box {}", crate::ipc::SING_BOX_VERSION),
             String::new(),
             "== UI log ==".into(),

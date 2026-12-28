@@ -25,6 +25,7 @@ use std::time::Duration;
 
 const FONT_CSS: &str = include_str!("../assets/fonts.css");
 const STYLE_CSS: &str = include_str!("../assets/style.css");
+const LOGO_B64: &str = include_str!("../assets/logo.b64.txt");
 /// Captcha stage width in CSS pixels; Windscribe's coordinate space is 221.
 const CAPTCHA_STAGE_WIDTH: f64 = 368.0;
 const CAPTCHA_SPACE: f64 = 221.0;
@@ -32,7 +33,7 @@ const CAPTCHA_SPACE: f64 = 221.0;
 /// Launches the desktop UI.
 pub fn launch() {
     let window = WindowBuilder::new()
-        .with_title("WindBro")
+        .with_title("Badban — بادبان")
         .with_inner_size(LogicalSize::new(500.0, 780.0))
         .with_min_inner_size(LogicalSize::new(420.0, 620.0))
         .with_resizable(true);
@@ -50,29 +51,10 @@ pub fn launch() {
         .launch(App);
 }
 
-/// Generates a simple gradient app icon in code (no binary asset needed).
+/// App/window/tray icon: the Badban logo, embedded as raw RGBA.
 fn app_icon() -> Option<dioxus::desktop::tao::window::Icon> {
     const SIZE: u32 = 64;
-    let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let t = (x + y) as f32 / (2 * SIZE) as f32;
-            let r = (34.0_f32 - 79.0).mul_add(t, 79.0) as u8;
-            let g = (211.0_f32 - 124.0).mul_add(t, 124.0) as u8;
-            let b = (238.0_f32 - 255.0).mul_add(t, 255.0) as u8;
-            // Rounded corners.
-            let corner = 14.0_f32;
-            let dx = (x as f32).min(SIZE as f32 - 1.0 - x as f32);
-            let dy = (y as f32).min(SIZE as f32 - 1.0 - y as f32);
-            let alpha = if dx < corner && dy < corner {
-                let dist = (corner - dx).hypot(corner - dy);
-                if dist > corner { 0 } else { 255 }
-            } else {
-                255
-            };
-            rgba.extend_from_slice(&[r, g, b, alpha]);
-        }
-    }
+    let rgba = include_bytes!("../assets/logo-64.rgba").to_vec();
     dioxus::desktop::tao::window::Icon::from_rgba(rgba, SIZE, SIZE).ok()
 }
 
@@ -150,10 +132,10 @@ fn App() -> Element {
     let window = use_window();
     use_hook(|| {
         let menu = Menu::new();
-        let show = MenuItem::with_id("show", "نمایش WindBro", true, None);
+        let show = MenuItem::with_id("show", "نمایش Badban", true, None);
         let quit = MenuItem::with_id("quit", "خروج", true, None);
         let _ = menu.append_items(&[&show, &PredefinedMenuItem::separator(), &quit]);
-        let _tray = init_tray_icon(menu, None);
+        let _tray = init_tray_icon(menu, app_icon());
     });
     {
         let window = window.clone();
@@ -185,7 +167,7 @@ fn App() -> Element {
             let service = service.clone();
             async move {
                 let Some(service) = service.clone() else {
-                    error.set(Some("WindBro could not open its data directory.".into()));
+                    error.set(Some("Badban could not open its data directory.".into()));
                     screen.set(Screen::Login);
                     return;
                 };
@@ -263,9 +245,9 @@ fn App() -> Element {
             dir: lang.dir(),
             lang: lang.code(),
             header {
-                div { class: "logo", "🌬" }
+                img { class: "logo", src: "data:image/png;base64,{LOGO_B64}", alt: "Badban" }
                 div {
-                    div { class: "title", "WindBro" }
+                    div { class: "title", "Badban — بادبان" }
                     div { class: "subtitle",
                         {t("کلاینت غیررسمی Windscribe — پروکسی HTTPS روی پورت ۴۴۳",
                            "Unofficial Windscribe client — HTTPS proxy on port 443")}

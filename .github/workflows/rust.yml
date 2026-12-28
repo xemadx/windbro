@@ -1,4 +1,4 @@
-name: WindBro Rust (Windows)
+name: Badban Rust (Windows)
 
 on:
   push:
@@ -101,9 +101,9 @@ jobs:
       - name: Stage portable bundle
         run: |
           $ErrorActionPreference = "Stop"
-          $stage = "dist/WindBro"
+          $stage = "dist/Babban"
           New-Item -ItemType Directory -Force "$stage/engine" | Out-Null
-          Copy-Item target/release/WindBro.exe $stage/
+          Copy-Item target/release/Babban.exe $stage/
           Copy-Item engine/* "$stage/engine/"
           Copy-Item README.md, THIRD-PARTY-NOTICES.md, CHANGELOG.md $stage/
           Get-ChildItem "$stage/engine" | ForEach-Object {
@@ -112,15 +112,15 @@ jobs:
           }
           foreach ($cliArg in @("--version", "--self-test")) {
             $outFile = Join-Path $env:RUNNER_TEMP "windbro-cli.txt"
-            $proc = Start-Process "$stage/WindBro.exe" -ArgumentList $cliArg -Wait -PassThru `
+            $proc = Start-Process "$stage/Babban.exe" -ArgumentList $cliArg -Wait -PassThru `
               -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err"
             Get-Content $outFile -ErrorAction SilentlyContinue
             Get-Content "$outFile.err" -ErrorAction SilentlyContinue
-            if ($proc.ExitCode -ne 0) { throw "WindBro $cliArg exited $($proc.ExitCode)" }
+            if ($proc.ExitCode -ne 0) { throw "Badban $cliArg exited $($proc.ExitCode)" }
           }
-          $exe = Get-Item "$stage/WindBro.exe"
-          Write-Host "WindBro.exe size: $($exe.Length) bytes"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/WindBro-2.0.0-beta.3-portable-x64.zip" -Force
+          $exe = Get-Item "$stage/Babban.exe"
+          Write-Host "Badban.exe size: $($exe.Length) bytes"
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Badban-2.0.0-beta.4-portable-x64.zip" -Force
 
       - name: Install NSIS (pinned)
         run: |
@@ -131,21 +131,21 @@ jobs:
       - name: Build NSIS installer
         run: |
           makensis /VERSION
-          makensis /DSTAGE_DIR="$PWD\dist\WindBro" /DOUT_FILE="$PWD\dist\WindBro-2.0.0-beta.3-setup-x64.exe" installer\windbro.nsi
+          makensis /DSTAGE_DIR="$PWD\dist\Badban" /DOUT_FILE="$PWD\dist\Badban-2.0.0-beta.4-setup-x64.exe" installer\windbro.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 
       - name: Smoke test silent install and uninstall
         run: |
           $ErrorActionPreference = "Stop"
-          $installDir = Join-Path $env:RUNNER_TEMP "WindBroSmoke"
-          $setup = Resolve-Path "dist/WindBro-2.0.0-beta.3-setup-x64.exe"
+          $installDir = Join-Path $env:RUNNER_TEMP "BadbanSmoke"
+          $setup = Resolve-Path "dist/Badban-2.0.0-beta.4-setup-x64.exe"
           $proc = Start-Process $setup -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "installer exited $($proc.ExitCode)" }
-          foreach ($file in @("WindBro.exe", "engine\sing-box.exe", "engine\libcronet.dll", "engine\wintun.dll", "uninstall.exe")) {
+          foreach ($file in @("Badban.exe", "engine\sing-box.exe", "engine\libcronet.dll", "engine\wintun.dll", "uninstall.exe")) {
             if (-not (Test-Path (Join-Path $installDir $file))) { throw "installed file missing: $file" }
           }
           $outFile = Join-Path $env:RUNNER_TEMP "windbro-installed.txt"
-          $proc = Start-Process (Join-Path $installDir "WindBro.exe") -ArgumentList "--self-test" `
+          $proc = Start-Process (Join-Path $installDir "Badban.exe") -ArgumentList "--self-test" `
             -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err"
           Get-Content $outFile -ErrorAction SilentlyContinue
           Get-Content "$outFile.err" -ErrorAction SilentlyContinue
@@ -153,13 +153,13 @@ jobs:
           $uninstaller = Join-Path $installDir "uninstall.exe"
           $proc = Start-Process $uninstaller -ArgumentList "/S", "_?=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "uninstaller exited $($proc.ExitCode)" }
-          if (Test-Path (Join-Path $installDir "WindBro.exe")) { throw "uninstall left WindBro.exe behind" }
+          if (Test-Path (Join-Path $installDir "Badban.exe")) { throw "uninstall left Badban.exe behind" }
           Write-Host "smoke test ok"
 
       - name: GUI screenshot smoke (best effort)
         continue-on-error: true
         run: |
-          $proc = Start-Process "dist/WindBro/WindBro.exe" -PassThru
+          $proc = Start-Process "dist/Babban/Babban.exe" -PassThru
           Start-Sleep -Seconds 10
           $alive = -not $proc.HasExited
           Write-Host "GUI alive after 10s: $alive"
@@ -190,8 +190,8 @@ jobs:
         with:
           name: windbro-windows-x64
           path: |
-            dist/WindBro-2.0.0-beta.3-setup-x64.exe
-            dist/WindBro-2.0.0-beta.3-portable-x64.zip
+            dist/Badban-2.0.0-beta.4-setup-x64.exe
+            dist/Badban-2.0.0-beta.4-portable-x64.zip
             dist/SHA256SUMS
             dist/gui-screenshot.png
           if-no-files-found: error
@@ -215,5 +215,5 @@ jobs:
         run: |
           gh release create $env:GITHUB_REF_NAME dist/* `
             --repo $env:GITHUB_REPOSITORY `
-            --title "WindBro $env:GITHUB_REF_NAME" `
+            --title "Badban $env:GITHUB_REF_NAME" `
             --generate-notes

@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
         Some("--version" | "-V") => {
-            println!("WindBro {}", windbro::VERSION);
+            println!("Badban {}", windbro::VERSION);
             println!("sing-box {}", windbro::ipc::SING_BOX_VERSION);
             ExitCode::SUCCESS
         }
@@ -33,7 +33,7 @@ fn main() -> ExitCode {
         },
         Some("--helper") => {
             let Some(pipe_name) = args.get(2) else {
-                eprintln!("usage: WindBro --helper <pipe-name>");
+                eprintln!("usage: Badban --helper <pipe-name>");
                 return ExitCode::FAILURE;
             };
             match windbro::helper::run_helper(pipe_name) {
@@ -45,8 +45,8 @@ fn main() -> ExitCode {
             }
         }
         Some("--help" | "-h") => {
-            println!("WindBro {}", windbro::VERSION);
-            println!("Usage: WindBro [--version] [--self-test]");
+            println!("Badban {}", windbro::VERSION);
+            println!("Usage: Badban [--version] [--self-test]");
             ExitCode::SUCCESS
         }
         _ => {
@@ -56,7 +56,7 @@ fn main() -> ExitCode {
             #[cfg(feature = "gui")]
             windbro::ui::launch();
             #[cfg(not(feature = "gui"))]
-            println!("WindBro {} (built without GUI)", windbro::VERSION);
+            println!("Badban {} (built without GUI)", windbro::VERSION);
             ExitCode::SUCCESS
         }
     }
