@@ -143,8 +143,10 @@ pub mod captcha {
         Ok(())
     }
 
-    /// Exact slider-captcha geometry (same semantics as the original
-    /// client): scene is 221 units wide, `scale = 221 / bg.width`,
+    /// Exact slider-captcha geometry.
+    ///
+    /// Same semantics as the original client: scene is 221 units
+    /// wide, `scale = 221 / bg.width`,
     /// scene height `bg.height * scale`; the piece is drawn at
     /// `(x0, top * scale)` sized `(piece.width * scale,
     /// piece.height * scale)` scene units, `top` in bitmap pixels,
@@ -153,17 +155,24 @@ pub mod captcha {
     /// rounded x0 and trail y the touch y, both scene units.
     #[derive(Debug, Clone, Copy, PartialEq)]
     pub struct Geometry {
+        /// Scene units per bitmap pixel: `221 / background.width`.
         pub scale: f64,
+        /// Scene height in units.
         pub scene_height: f64,
+        /// Piece width in scene units.
         pub piece_width_units: f64,
+        /// Piece height in scene units.
         pub piece_height_units: f64,
+        /// Piece top in scene units (`top * scale`).
         pub piece_top_units: f64,
+        /// Maximum piece x in scene units.
         pub max_x0: f64,
     }
 
     impl Geometry {
+        /// Builds the geometry from bitmap dimensions and `top`.
         #[must_use]
-        pub fn new(
+        pub const fn new(
             background_width: u32,
             background_height: u32,
             piece_width: u32,
@@ -182,6 +191,7 @@ pub mod captcha {
             }
         }
 
+        /// Clamps piece x to the scene.
         #[must_use]
         pub fn clamp_x0(&self, x0: f64) -> f64 {
             x0.clamp(0.0, self.max_x0)
