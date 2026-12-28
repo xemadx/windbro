@@ -53,7 +53,7 @@ proptest! {
             hostname: host,
             address: "203.0.113.10".parse().expect("ip"),
         };
-        if let Ok(config) = build_config(&[resolved], &creds, &options) {
+        if let Ok(config) = build_config(&resolved, &creds, &options) {
             let text = config.to_string();
             prop_assert!(!text.contains("process_name"));
             prop_assert!(!text.contains("\"type\":\"mixed\""));

@@ -149,11 +149,26 @@ impl Service {
         let hash = self
             .stored_session()
             .ok_or_else(|| Error::Validation("not signed in".into()))?;
-        let creds = self.api.get_credentials(&hash).await?;
         let settings = self.settings();
         let label = format!("{} — {}", server.country_name, server.display_name());
+        // Pick the session's single fixed host by a real TLS-handshake
+        // ping BEFORE connecting. There is no urltest in the engine
+        // config, so this host (and the exit IP) stays fixed for the
+        // whole session; the remaining hosts are only fallbacks while
+        // the connection is being established. The app's own traffic
+        // bypasses the tunnel (process_path rule), so these pings are
+        // direct even when switching servers while connected. Pings run
+        // concurrently with the credentials fetch so host selection adds
+        // no serial delay to the click.
+        let hostnames = server.hostnames();
+        let (creds, pings) = tokio::join!(
+            self.api.get_credentials(&hash),
+            crate::ping::ping_many(hostnames.clone())
+        );
+        let creds = creds?;
+        let hostnames = crate::ping::order_hosts_by_ping(hostnames, &pings);
         let request = HelperRequest::Connect {
-            hostnames: server.hostnames(),
+            hostnames,
             creds,
             allow_lan: settings.allow_lan,
             kill_switch: settings.kill_switch,

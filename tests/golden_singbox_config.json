@@ -57,7 +57,7 @@
       ],
       "auto_route": true,
       "interface_name": "Badban",
-      "mtu": 9000,
+      "mtu": 1400,
       "stack": "mixed",
       "strict_route": true,
       "tag": "tun-in",
@@ -65,7 +65,7 @@
     }
   ],
   "log": {
-    "level": "info",
+    "level": "warn",
     "output": "C:\\ProgramData\\WindBro\\engine.log",
     "timestamp": true
   },
@@ -75,38 +75,13 @@
       "password": "secret",
       "server": "203.0.113.10",
       "server_port": 443,
-      "tag": "ws-1",
+      "tag": "proxy",
       "tls": {
         "enabled": true,
         "server_name": "ams-001.windscribe.com"
       },
       "type": "http",
       "username": "user"
-    },
-    {
-      "connect_timeout": "8s",
-      "password": "secret",
-      "server": "203.0.113.10",
-      "server_port": 443,
-      "tag": "ws-2",
-      "tls": {
-        "enabled": true,
-        "server_name": "ams-002.windscribe.com"
-      },
-      "type": "http",
-      "username": "user"
-    },
-    {
-      "interrupt_exist_connections": true,
-      "interval": "1m",
-      "outbounds": [
-        "ws-1",
-        "ws-2"
-      ],
-      "tag": "proxy",
-      "tolerance": 150,
-      "type": "urltest",
-      "url": "https://www.gstatic.com/generate_204"
     },
     {
       "tag": "direct",
@@ -119,13 +94,6 @@
     "final": "proxy",
     "find_process": true,
     "rules": [
-      {
-        "action": "sniff"
-      },
-      {
-        "action": "hijack-dns",
-        "protocol": "dns"
-      },
       {
         "action": "hijack-dns",
         "port": 53

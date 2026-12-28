@@ -19,6 +19,7 @@ pub mod redact;
 pub mod service;
 pub mod state;
 pub mod storage;
+pub mod traffic;
 pub mod validation;
 
 #[cfg(feature = "gui")]
@@ -53,12 +54,12 @@ pub fn self_test() -> error::Result<String> {
         password: zeroize::Zeroizing::new("self-test".into()),
     };
     let cfg = config::build_config(
-        &[config::ResolvedHost {
+        &config::ResolvedHost {
             hostname: "ams-001.windscribe.com".into(),
             address: "203.0.113.10"
                 .parse()
                 .map_err(|_| error::Error::Validation("test ip".into()))?,
-        }],
+        },
         &creds,
         &config::ConfigOptions {
             app_path: PathBuf::from(r"C:\Program Files\WindBro\WindBro.exe"),
@@ -69,7 +70,10 @@ pub fn self_test() -> error::Result<String> {
         },
     )?;
     let text = cfg.to_string();
-    if text.contains("process_name") || text.contains("\"type\": \"mixed\"") {
+    if text.contains("process_name")
+        || text.contains("\"type\": \"mixed\"")
+        || text.contains("urltest")
+    {
         return Err(error::Error::Validation(
             "config contains a forbidden inbound or rule".into(),
         ));

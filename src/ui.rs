@@ -10,6 +10,7 @@ use crate::ipc::HelperStatus;
 use crate::models::{Captcha, DataCenter, SessionInfo};
 use crate::service::Service;
 use crate::state::ConnectionState;
+use crate::traffic::{RateTracker, format_rate};
 use crate::validation::captcha::{Geometry as CaptchaGeometry, image_dimensions_b64};
 use dioxus::desktop::trayicon::{
     init_tray_icon,
@@ -21,7 +22,7 @@ use dioxus::desktop::{
 };
 use dioxus::prelude::*;
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const FONT_CSS: &str = include_str!("../assets/fonts.css");
 const STYLE_CSS: &str = include_str!("../assets/style.css");
@@ -65,6 +66,28 @@ fn tray_icon() -> Option<dioxus::desktop::trayicon::Icon> {
         64,
     )
     .ok()
+}
+
+/// Optimistic click feedback: set synchronously in the click handler,
+/// before any async work, so the status card reacts the instant the user
+/// clicks instead of when the helper finally answers (UAC + engine start
+/// + real probe can take seconds). Also the debounce guard: while a
+/// pending action exists, further connect/disconnect clicks are ignored
+/// rather than queued behind it on the helper.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Pending {
+    Connecting,
+    Disconnecting,
+}
+
+/// One-shot result flash on the power button + hero card: green tick and
+/// halo the moment a connection lands, red cross and halo the moment it
+/// drops, then back to the normal white button. Cleared by a timer in
+/// the completion handler; never blocks the click.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flash {
+    On,
+    Off,
 }
 
 #[derive(Clone, PartialEq)]
@@ -126,6 +149,9 @@ fn App() -> Element {
     let search = use_signal(String::new);
     let mut selected_id = use_signal(|| Option::<i64>::None);
     let mut status = use_signal(|| Option::<HelperStatus>::None);
+    let speed = use_signal(|| (0.0_f64, 0.0_f64));
+    let pending = use_signal(|| Option::<Pending>::None);
+    let flash = use_signal(|| Option::<Flash>::None);
     let favorites = use_signal(|| {
         service
             .as_ref()
@@ -222,6 +248,38 @@ fn App() -> Element {
         });
     }
 
+    // Live speed from the TUN adapter's own counters, once a second
+    // while connected. No Clash API listener, no extra local port.
+    {
+        let mut speed = speed;
+        use_future(move || async move {
+            let mut tracker = RateTracker::default();
+            let mut last = Instant::now();
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let connected = status()
+                    .as_ref()
+                    .is_some_and(|current| current.state.is_connected());
+                if !connected {
+                    tracker.reset();
+                    speed.set((0.0, 0.0));
+                    last = Instant::now();
+                    continue;
+                }
+                let now = Instant::now();
+                let elapsed = now.duration_since(last).as_secs_f64();
+                last = now;
+                match crate::platform::tun_counters() {
+                    Some(counters) => speed.set(tracker.sample(counters, elapsed)),
+                    None => {
+                        tracker.reset();
+                        speed.set((0.0, 0.0));
+                    }
+                }
+            }
+        });
+    }
+
     let push_log = move |line: String| {
         let mut log_lines = log_lines;
         log_lines.with_mut(|lines| {
@@ -291,7 +349,7 @@ fn App() -> Element {
                 ),
                 Screen::Main => main_view(
                     service, lang, busy, error, notice, screen, session, servers,
-                    pings, pinging, search, selected_id, status, favorites, allow_lan,
+                    pings, pinging, search, selected_id, status, speed, pending, flash, favorites, allow_lan,
                     kill_switch, log_lines, show_log, push_log,
                 ),
             }
@@ -606,6 +664,9 @@ fn main_view(
     mut search: Signal<String>,
     mut selected_id: Signal<Option<i64>>,
     mut status: Signal<Option<HelperStatus>>,
+    speed: Signal<(f64, f64)>,
+    mut pending: Signal<Option<Pending>>,
+    mut flash: Signal<Option<Flash>>,
     mut favorites: Signal<Vec<i64>>,
     mut allow_lan: Signal<bool>,
     mut kill_switch: Signal<bool>,
@@ -618,8 +679,8 @@ fn main_view(
     let state = current_status
         .as_ref()
         .map_or(ConnectionState::Disconnected, |s| s.state.clone());
-    let connected = state.is_connected();
-    let state_busy = state.is_busy() || busy();
+    let connected = state.is_connected() && pending() != Some(Pending::Disconnecting);
+    let state_busy = state.is_busy() || busy() || pending().is_some();
     let public_ip = match &state {
         ConnectionState::Connected { public_ip } => public_ip.clone(),
         _ => None,
@@ -629,43 +690,62 @@ fn main_view(
         .and_then(|s| s.label.clone())
         .unwrap_or_default();
 
-    let (status_title, status_sub) = match &state {
-        ConnectionState::Disconnected => (
-            t("قطع است", "Disconnected"),
-            t(
-                "یک سرور انتخاب کن و دکمه‌ی اتصال را بزن.",
-                "Pick a server and press connect.",
-            )
-            .to_owned(),
-        ),
-        ConnectionState::Connecting => (
+    let (status_title, status_sub) = match pending() {
+        // Instant feedback, ahead of the helper's real state.
+        Some(Pending::Connecting) => (
             t("در حال اتصال…", "Connecting…"),
             t(
-                "منتظر تأیید مدیر سیستم و تست واقعی مسیر پروکسی هستیم.",
-                "Waiting for admin approval and a real proxy-path probe.",
+                "در حال انتخاب سریع‌ترین هاست و برقراری اتصال…",
+                "Picking the fastest host and connecting…",
             )
             .to_owned(),
         ),
-        ConnectionState::Connected { .. } => (t("متصل است", "Connected"), status_label),
-        ConnectionState::Reconnecting => (
-            t("در حال اتصال دوباره…", "Reconnecting…"),
-            t(
-                "موتور قطع شد؛ WindBro دارد خودش وصلش می‌کند.",
-                "The engine dropped; WindBro is restarting it.",
-            )
-            .to_owned(),
+        Some(Pending::Disconnecting) => (
+            t("در حال قطع…", "Disconnecting…"),
+            t("در حال بستن تونل…", "Closing the tunnel…").to_owned(),
         ),
-        ConnectionState::Failed { message } => {
-            (t("اتصال ناموفق بود", "Connection failed"), message.clone())
-        }
+        None => match &state {
+            ConnectionState::Disconnected => (
+                t("قطع است", "Disconnected"),
+                t(
+                    "یک سرور انتخاب کن و دکمه‌ی اتصال را بزن.",
+                    "Pick a server and press connect.",
+                )
+                .to_owned(),
+            ),
+            ConnectionState::Connecting => (
+                t("در حال اتصال…", "Connecting…"),
+                t(
+                    "منتظر تأیید مدیر سیستم و تست واقعی مسیر پروکسی هستیم.",
+                    "Waiting for admin approval and a real proxy-path probe.",
+                )
+                .to_owned(),
+            ),
+            ConnectionState::Connected { .. } => (t("متصل است", "Connected"), status_label),
+            ConnectionState::Reconnecting => (
+                t("در حال اتصال دوباره…", "Reconnecting…"),
+                t(
+                    "موتور قطع شد؛ WindBro دارد خودش وصلش می‌کند.",
+                    "The engine dropped; WindBro is restarting it.",
+                )
+                .to_owned(),
+            ),
+            ConnectionState::Failed { message } => {
+                (t("اتصال ناموفق بود", "Connection failed"), message.clone())
+            }
+        },
     };
 
     let connect_to = {
         let service = service.clone();
         move |server: DataCenter| {
+            if pending().is_some() {
+                return; // debounce: one action at a time, never queued
+            }
             let Some(service) = service.clone() else {
                 return;
             };
+            pending.set(Some(Pending::Connecting));
             busy.set(true);
             error.set(None);
             notice.set(None);
@@ -676,17 +756,28 @@ fn main_view(
                 server.display_name()
             ));
             spawn(async move {
-                match service.connect(server).await {
+                let result_flash = match service.connect(server).await {
                     Ok(new_status) => {
                         push_log(format!("helper state: {:?}", new_status.state));
+                        let landed = new_status.state.is_connected();
                         status.set(Some(new_status));
+                        if landed { Flash::On } else { Flash::Off }
                     }
                     Err(err) => {
                         push_log(format!("connect failed: {err}"));
                         error.set(Some(err.to_string()));
+                        Flash::Off
                     }
-                }
+                };
+                pending.set(None);
                 busy.set(false);
+                flash.set(Some(result_flash));
+                spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(1500)).await;
+                    if flash() == Some(result_flash) {
+                        flash.set(None);
+                    }
+                });
             });
         }
     };
@@ -695,18 +786,33 @@ fn main_view(
         let service = service.clone();
         let mut connect_to = connect_to.clone();
         move |_| {
-            if connected || state_busy {
+            if pending().is_some() {
+                return; // debounce: ignore clicks while an action runs
+            }
+            if connected {
                 let Some(service) = service.clone() else {
                     return;
                 };
+                pending.set(Some(Pending::Disconnecting));
                 busy.set(true);
                 spawn(async move {
                     match service.disconnect().await {
                         Ok(new_status) => status.set(Some(new_status)),
                         Err(err) => error.set(Some(err.to_string())),
                     }
+                    pending.set(None);
                     busy.set(false);
+                    flash.set(Some(Flash::Off));
+                    spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        if flash() == Some(Flash::Off) {
+                            flash.set(None);
+                        }
+                    });
                 });
+                return;
+            }
+            if state_busy {
                 return;
             }
             let list = servers();
@@ -872,13 +978,42 @@ fn main_view(
         format!("{} · {plan}", info.username)
     });
 
+    let hero_class = match flash() {
+        Some(Flash::On) => "card hero hero-on flash-on",
+        Some(Flash::Off) => "card hero flash-off",
+        None if connected => "card hero hero-on",
+        None => "card hero",
+    };
+    let power_class = if pending().is_some() || (state_busy && !connected) {
+        "power busy"
+    } else if connected && flash() == Some(Flash::On) {
+        "power on flash-on"
+    } else if connected {
+        "power on"
+    } else if flash() == Some(Flash::Off) {
+        "power off-flash"
+    } else {
+        "power"
+    };
+    let power_icon = if connected {
+        "✓"
+    } else if flash() == Some(Flash::Off) && pending().is_none() {
+        "✕"
+    } else {
+        "⏻"
+    };
+
     rsx! {
-        div { class: "card",
+        div { class: "{hero_class}",
             div { class: "status-row",
                 button {
-                    class: if connected { "power on" } else if state_busy { "power busy" } else { "power" },
+                    class: "{power_class}",
                     onclick: power_click,
-                    "⏻"
+                    if pending().is_some() {
+                        div { class: "spinner power-spinner" }
+                    } else {
+                        span { class: "power-icon", "{power_icon}" }
+                    }
                 }
                 div {
                     div { class: "status-title", "{status_title}" }
@@ -895,10 +1030,16 @@ fn main_view(
                                 {t("کیل‌سوییچ فعال است", "Kill switch is active")}
                             }
                         }
+                        if connected && pending().is_none() {
+                            div { class: "speed-row",
+                                span { class: "speed-pill", "↓ {format_rate(speed().0)}" }
+                                span { class: "speed-pill up", "↑ {format_rate(speed().1)}" }
+                            }
+                        }
                     }
                 }
                 div { class: "spacer" }
-                div { class: "status-sub", "{account_line}" }
+                div { class: "account-line", "{account_line}" }
             }
         }
         div { class: "toolbar",

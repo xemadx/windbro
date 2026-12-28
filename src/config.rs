@@ -7,6 +7,33 @@
 //!   and of the sing-box engine go direct, for API and proxy traffic;
 //! - public UDP is rejected, DNS is hijacked into fake-IP + DoH-over-proxy;
 //! - the final outbound is the proxy; there is no direct fallback.
+//!
+//! Throughput notes (the outbound is a TCP stream — HTTP CONNECT over
+//! TLS — so this is TCP-in-TCP, unlike a UDP-based VPN):
+//! - TUN MTU is 1400, not the 9000 the Python original used. A 9000 MTU
+//!   negotiates a ~8960-byte inner MSS; every outer-path loss then stalls
+//!   or retransmits a huge chunk of the inner stream, which is exactly
+//!   where upload collapses. 1400 keeps one inner segment roughly aligned
+//!   with one outer segment (1500 Ethernet minus IP/TCP/TLS overhead)
+//!   without paying 1280's extra per-packet cost.
+//! - No `sniff` rule: no route rule needs a sniffed domain/protocol
+//!   (fake-IP already maps IPs back to domains, DNS is hijacked by port),
+//!   so connections are not held while sing-box peeks at first bytes.
+//! - Exactly ONE proxy host per session, chosen before connecting by a
+//!   real TLS-handshake ping (see `ping::order_hosts_by_ping`); fallback
+//!   to the next host happens only while the connection is being
+//!   established (helper), never mid-session. The Python original (and
+//!   beta.5) used urltest with `interval: 1m` +
+//!   `interrupt_exist_connections: true`: every minute it could switch
+//!   hosts, changing the exit IP and killing every live connection —
+//!   Telegram uploads crawl and the app drops to "Connecting..." on each
+//!   switch. No urltest outbound exists anymore, so the exit IP is fixed
+//!   for the whole session.
+//! - Engine log level is `warn`: `info` wrote a line per connection to
+//!   disk (and through antivirus scanning) on the data path's host.
+//! - `stack: mixed` (system TCP, gVisor UDP) and
+//!   `auto_detect_interface: true` are already the fast Windows settings
+//!   and stay. Multiplex does not exist for HTTP proxy outbounds.
 
 use crate::error::{Error, Result};
 use crate::models::ProxyCreds;
@@ -49,69 +76,40 @@ fn parent_domain(host: &str) -> String {
     }
 }
 
-/// Builds the complete sing-box configuration as JSON.
+/// Builds the complete sing-box configuration as JSON for ONE fixed
+/// proxy host (see the module docs for why there is no urltest).
 ///
-/// Every hostname is re-validated here even though the API client already
+/// The hostname is re-validated here even though the API client already
 /// filtered the list: the helper treats its IPC input as untrusted.
 pub fn build_config(
-    hosts: &[ResolvedHost],
+    host: &ResolvedHost,
     creds: &ProxyCreds,
     options: &ConfigOptions,
 ) -> Result<Value> {
-    if hosts.is_empty() {
-        return Err(Error::Validation(
-            "at least one proxy host is required".into(),
-        ));
-    }
-    if hosts.len() > 4 {
-        return Err(Error::Validation(
-            "at most four proxy hosts are allowed".into(),
-        ));
-    }
     if creds.username.is_empty() || creds.password.is_empty() {
         return Err(Error::Validation("proxy credentials are empty".into()));
     }
-
-    let mut outbounds: Vec<Value> = Vec::new();
-    let mut members: Vec<String> = Vec::new();
-    for (i, host) in hosts.iter().enumerate() {
-        let hostname = validate_proxy_hostname(&host.hostname)?;
-        if !host.address.is_ipv4() {
-            return Err(Error::Validation(format!(
-                "proxy host {hostname} did not resolve to IPv4"
-            )));
-        }
-        let tag = if hosts.len() == 1 {
-            "proxy".to_owned()
-        } else {
-            format!("ws-{}", i + 1)
-        };
-        members.push(tag.clone());
-        outbounds.push(json!({
+    let hostname = validate_proxy_hostname(&host.hostname)?;
+    if !host.address.is_ipv4() {
+        return Err(Error::Validation(format!(
+            "proxy host {hostname} did not resolve to IPv4"
+        )));
+    }
+    let outbounds = vec![
+        json!({
             "type": "http",
-            "tag": tag,
+            "tag": "proxy",
             "server": host.address.to_string(),
             "server_port": 443,
             "username": creds.username,
             "password": creds.password.as_str(),
             "tls": { "enabled": true, "server_name": hostname },
             "connect_timeout": "8s"
-        }));
-    }
-    if hosts.len() > 1 {
-        outbounds.push(json!({
-            "type": "urltest",
-            "tag": "proxy",
-            "outbounds": members,
-            "url": "https://www.gstatic.com/generate_204",
-            "interval": "1m",
-            "tolerance": 150,
-            "interrupt_exist_connections": true
-        }));
-    }
-    outbounds.push(json!({ "type": "direct", "tag": "direct" }));
+        }),
+        json!({ "type": "direct", "tag": "direct" }),
+    ];
 
-    let mut real_dns: Vec<String> = hosts.iter().map(|h| parent_domain(&h.hostname)).collect();
+    let mut real_dns: Vec<String> = vec![parent_domain(&hostname)];
     // Windows connectivity checks need real DNS answers.
     real_dns.push("msftncsi.com".into());
     real_dns.push("msftconnecttest.com".into());
@@ -119,8 +117,6 @@ pub fn build_config(
     real_dns.dedup();
 
     let mut rules: Vec<Value> = vec![
-        json!({ "action": "sniff" }),
-        json!({ "protocol": "dns", "action": "hijack-dns" }),
         json!({ "port": 53, "action": "hijack-dns" }),
         json!({
             "process_path": [
@@ -142,7 +138,7 @@ pub fn build_config(
 
     Ok(json!({
         "log": {
-            "level": "info",
+            "level": "warn",
             "timestamp": true,
             "output": options.log_path.to_string_lossy()
         },
@@ -162,9 +158,9 @@ pub fn build_config(
         "inbounds": [{
             "type": "tun",
             "tag": "tun-in",
-            "interface_name": "Badban",
+            "interface_name": crate::traffic::TUN_INTERFACE_NAME,
             "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
-            "mtu": 9000,
+            "mtu": 1400,
             "auto_route": true,
             "strict_route": true,
             "stack": "mixed"
@@ -218,15 +214,8 @@ mod tests {
 
     #[test]
     fn golden_config_has_no_local_proxy_and_no_process_name() {
-        let cfg = build_config(
-            &[
-                host("ams-001.windscribe.com"),
-                host("ams-002.windscribe.com"),
-            ],
-            &creds(),
-            &options(true),
-        )
-        .expect("config");
+        let cfg = build_config(&host("ams-001.windscribe.com"), &creds(), &options(true))
+            .expect("config");
         let text = serde_json::to_string_pretty(&cfg).expect("json");
         assert!(!text.contains("process_name"), "{text}");
         assert!(!text.contains("python"), "{text}");
@@ -234,15 +223,30 @@ mod tests {
         assert!(!text.contains("20808"), "{text}");
         assert!(text.contains("process_path"), "{text}");
         assert_eq!(cfg["route"]["final"], "proxy");
+        // Throughput/stability invariants: small TUN MTU for
+        // TCP-in-TCP, no sniff hold, no per-connection info logging,
+        // and NO urltest — one fixed host, so the exit IP cannot change
+        // and live connections (Telegram uploads) are never killed by a
+        // host switch.
+        assert_eq!(cfg["inbounds"][0]["mtu"], 1400);
+        assert_eq!(cfg["inbounds"][0]["stack"], "mixed");
+        assert_eq!(cfg["route"]["auto_detect_interface"], true);
+        assert_eq!(cfg["log"]["level"], "warn");
+        assert!(!text.contains("\"sniff\""), "{text}");
+        assert!(!text.contains("urltest"), "{text}");
+        assert!(!text.contains("interrupt_exist_connections"), "{text}");
+        assert_eq!(cfg["outbounds"].as_array().map(Vec::len), Some(2));
+        assert_eq!(cfg["outbounds"][0]["tag"], "proxy");
+        assert_eq!(cfg["outbounds"][0]["type"], "http");
         assert_eq!(cfg["inbounds"].as_array().map(Vec::len), Some(1));
         assert_eq!(cfg["inbounds"][0]["type"], "tun");
     }
 
     #[test]
     fn lan_rule_only_when_enabled() {
-        let on = build_config(&[host("ams-001.windscribe.com")], &creds(), &options(true))
+        let on = build_config(&host("ams-001.windscribe.com"), &creds(), &options(true))
             .expect("config");
-        let off = build_config(&[host("ams-001.windscribe.com")], &creds(), &options(false))
+        let off = build_config(&host("ams-001.windscribe.com"), &creds(), &options(false))
             .expect("config");
         assert!(on.to_string().contains("ip_is_private"));
         assert!(!off.to_string().contains("ip_is_private"));
@@ -250,17 +254,16 @@ mod tests {
 
     #[test]
     fn hostile_hostname_is_rejected_at_config_time() {
-        let err = build_config(&[host("evil.example.com")], &creds(), &options(true));
+        let err = build_config(&host("evil.example.com"), &creds(), &options(true));
         assert!(err.is_err());
     }
 
     #[test]
-    fn empty_hosts_and_empty_creds_are_rejected() {
-        assert!(build_config(&[], &creds(), &options(true)).is_err());
+    fn empty_creds_are_rejected() {
         let empty = ProxyCreds {
             username: String::new(),
             password: Zeroizing::new(String::new()),
         };
-        assert!(build_config(&[host("ams-001.windscribe.com")], &empty, &options(true)).is_err());
+        assert!(build_config(&host("ams-001.windscribe.com"), &empty, &options(true)).is_err());
     }
 }

@@ -73,18 +73,22 @@ pub fn hide_console(command: &mut Command) {
     }
 }
 
-/// Flushes the DNS resolver cache after tunnel changes.
+/// Flushes the DNS resolver cache after tunnel changes. Fire-and-forget
+/// on a background thread: `ipconfig /flushdns` can take a second, and
+/// the disconnect click must not wait for it.
 #[allow(clippy::missing_const_for_fn)]
 pub fn flush_dns() {
     #[cfg(windows)]
     {
-        let system_root = std::env::var_os("SystemRoot")
-            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-        let ipconfig = system_root.join("System32").join("ipconfig.exe");
-        let mut command = Command::new(ipconfig);
-        command.arg("/flushdns");
-        hide_console(&mut command);
-        let _ = command.output();
+        std::thread::spawn(|| {
+            let system_root = std::env::var_os("SystemRoot")
+                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+            let ipconfig = system_root.join("System32").join("ipconfig.exe");
+            let mut command = Command::new(ipconfig);
+            command.arg("/flushdns");
+            hide_console(&mut command);
+            let _ = command.output();
+        });
     }
 }
 
@@ -150,6 +154,12 @@ mod stub {
         }
     }
 
+    /// TUN adapter byte counters. Stub off Windows: no adapter.
+    #[must_use]
+    pub const fn tun_counters() -> Option<(u64, u64)> {
+        None
+    }
+
     /// Whether this process is elevated.
     #[must_use]
     pub const fn is_elevated() -> bool {
@@ -194,7 +204,7 @@ mod stub {
 #[cfg(not(windows))]
 pub use stub::{
     HelperClient, JobGuard, KillSwitchGuard, acquire_single_instance, is_elevated, launch_helper,
-    protect_secret, serve_helper_pipe, unprotect_secret,
+    protect_secret, serve_helper_pipe, tun_counters, unprotect_secret,
 };
 
 #[cfg(windows)]
@@ -202,5 +212,5 @@ mod windows_impl;
 #[cfg(windows)]
 pub use windows_impl::{
     HelperClient, JobGuard, KillSwitchGuard, acquire_single_instance, is_elevated, launch_helper,
-    protect_secret, serve_helper_pipe, unprotect_secret,
+    protect_secret, serve_helper_pipe, tun_counters, unprotect_secret,
 };

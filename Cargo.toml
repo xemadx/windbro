@@ -1,6 +1,6 @@
 [package]
 name = "windbro"
-version = "2.0.0-beta.5"
+version = "2.0.0-beta.6"
 edition = "2024"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
@@ -41,6 +41,8 @@ zeroize = { version = "=1.9.2", features = ["derive", "serde"] }
 windows-sys = { version = "=0.59.0", features = [
     "Win32_Foundation",
     "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
     "Win32_NetworkManagement_WindowsFilteringPlatform",
     "Win32_Security",
     "Win32_Security_Authorization",

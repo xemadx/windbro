@@ -21,6 +21,7 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
     INVALID_HANDLE_VALUE, LocalFree,
 };
+use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0,
     FWP_MATCH_EQUAL, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK,
@@ -61,6 +62,47 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
 use windows_sys::core::{GUID, PWSTR};
+
+/// TUN adapter `(download_bytes, upload_bytes)` cumulative counters from
+/// IP Helper, for the UI's live speed display. Read-only and unprivileged;
+/// `None` when the adapter does not exist (not connected).
+#[must_use]
+pub fn tun_counters() -> Option<(u64, u64)> {
+    let mut table: *mut MIB_IF_TABLE2 = ptr::null_mut();
+    // SAFETY: table is an out-param; on success it owns a buffer that
+    // FreeMibTable releases below on every path.
+    let status = unsafe { GetIfTable2(&raw mut table) };
+    if status != 0 || table.is_null() {
+        return None;
+    }
+    // SAFETY: GetIfTable2 succeeded, so table points to NumEntries rows.
+    let rows = unsafe {
+        let count = usize::try_from((*table).NumEntries).unwrap_or(0);
+        std::slice::from_raw_parts((*table).Table.as_ptr(), count)
+    };
+    let aliases: Vec<(String, u64, u64)> = rows
+        .iter()
+        .map(|row| {
+            let end = row
+                .Alias
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(row.Alias.len());
+            (
+                String::from_utf16_lossy(&row.Alias[..end]),
+                row.InOctets,
+                row.OutOctets,
+            )
+        })
+        .collect();
+    // SAFETY: table came from GetIfTable2 and is freed exactly once.
+    unsafe { FreeMibTable(table.cast()) };
+    crate::traffic::pick_tun_counters(
+        aliases
+            .iter()
+            .map(|(alias, in_octets, out_octets)| (alias.as_str(), *in_octets, *out_octets)),
+    )
+}
 
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;

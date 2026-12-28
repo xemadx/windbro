@@ -60,3 +60,62 @@ pub async fn ping_many(hostnames: Vec<String>) -> Vec<Option<u32>> {
     }
     results
 }
+
+/// Orders a data center's hosts for one connection.
+///
+/// Reachable hosts by ascending TLS-handshake time first, unreachable
+/// ones last in their original order. The first entry becomes the
+/// session's single fixed
+/// host; the rest are only establishment-time fallbacks, so the exit IP
+/// never changes mid-session.
+#[must_use]
+pub fn order_hosts_by_ping(hostnames: Vec<String>, pings: &[Option<u32>]) -> Vec<String> {
+    let mut ranked: Vec<(usize, String, Option<u32>)> = hostnames
+        .into_iter()
+        .enumerate()
+        .map(|(index, hostname)| {
+            let ping = pings.get(index).copied().flatten();
+            (index, hostname, ping)
+        })
+        .collect();
+    ranked.sort_by(|a, b| match (a.2, b.2) {
+        (Some(x), Some(y)) => x.cmp(&y).then_with(|| a.0.cmp(&b.0)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.0.cmp(&b.0),
+    });
+    ranked
+        .into_iter()
+        .map(|(_, hostname, _)| hostname)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::order_hosts_by_ping;
+
+    fn hosts() -> Vec<String> {
+        ["a", "b", "c", "d"]
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn fastest_reachable_host_first() {
+        let ordered = order_hosts_by_ping(hosts(), &[Some(300), Some(90), None, Some(150)]);
+        assert_eq!(ordered, ["b", "d", "a", "c"]);
+    }
+
+    #[test]
+    fn all_unreachable_keeps_original_order() {
+        let ordered = order_hosts_by_ping(hosts(), &[None, None, None, None]);
+        assert_eq!(ordered, ["a", "b", "c", "d"]);
+    }
+
+    #[test]
+    fn ties_keep_original_order() {
+        let ordered = order_hosts_by_ping(hosts(), &[Some(100), Some(100), Some(50), None]);
+        assert_eq!(ordered, ["c", "a", "b", "d"]);
+    }
+}

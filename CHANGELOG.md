@@ -1,5 +1,32 @@
 # Changelog
 
+## 2.0.0-beta.6 — stable exit IP, faster upload, live speed
+
+- **No more urltest.** beta.5 (like the Python original) probed hosts
+  every minute with `interrupt_exist_connections: true`, so the exit IP
+  could change mid-session and every live connection was killed on each
+  switch — Telegram uploads crawled and the app kept dropping to
+  "Connecting...". Now the fastest host is chosen before connecting by a
+  real TLS-handshake ping and stays fixed for the whole session;
+  fallback to the next host happens only while connecting.
+- TUN MTU 9000 → 1400: this tunnel is TCP-in-TCP (HTTP CONNECT over
+  TLS), so a 9000-byte inner MSS made every outer loss stall a huge
+  chunk of the inner stream, collapsing upload. 1400 aligns inner and
+  outer segments.
+- Removed the `sniff` rule (no route rule needed it; fake-IP already
+  maps domains) and lowered the engine log to `warn` (no per-connection
+  disk writes).
+- Live download/upload speed in the status card, read once a second
+  from the TUN adapter's own counters — no extra local port.
+- Instant click feedback: the status card flips to Connecting…/
+  Disconnecting… with a spinner the moment you click (heavy work stays
+  async/off the UI thread), repeat clicks are debounced instead of
+  queued, and host pings run concurrently with the credentials fetch.
+- Redesigned UI: large central power button — green ✓ with a halo flash
+  on connect, red ✕ with a halo flash on disconnect, then back to the
+  normal white button — cleaner server cards, speed pills, and premium
+  spacing/typography/shadows.
+
 ## 2.0.0-beta.2 — captcha geometry fix
 
 - Slider captcha now uses the exact bitmap geometry: piece sized and

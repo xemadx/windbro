@@ -75,27 +75,20 @@ pub fn verify_engine(dir: &Path) -> Result<PathBuf> {
     Ok(exe)
 }
 
-/// Resolves hostnames to IPv4 addresses before the tunnel is up.
-pub fn resolve_hosts(hostnames: &[String]) -> Result<Vec<ResolvedHost>> {
-    let mut resolved = Vec::new();
-    for hostname in hostnames {
-        let hostname = validate_proxy_hostname(hostname)?;
-        let addresses = (hostname.as_str(), 443)
-            .to_socket_addrs()
-            .map_err(|e| Error::Network(format!("could not resolve {hostname}: {e}")))?;
-        let ipv4 = addresses
-            .map(|addr| addr.ip())
-            .find(IpAddr::is_ipv4)
-            .ok_or_else(|| Error::Network(format!("{hostname} has no IPv4 address")))?;
-        resolved.push(ResolvedHost {
-            hostname,
-            address: ipv4,
-        });
-    }
-    if resolved.is_empty() {
-        return Err(Error::Validation("no proxy hosts to resolve".into()));
-    }
-    Ok(resolved)
+/// Resolves one hostname to an IPv4 address before the tunnel is up.
+pub fn resolve_host(hostname: &str) -> Result<ResolvedHost> {
+    let hostname = validate_proxy_hostname(hostname)?;
+    let addresses = (hostname.as_str(), 443)
+        .to_socket_addrs()
+        .map_err(|e| Error::Network(format!("could not resolve {hostname}: {e}")))?;
+    let ipv4 = addresses
+        .map(|addr| addr.ip())
+        .find(IpAddr::is_ipv4)
+        .ok_or_else(|| Error::Network(format!("{hostname} has no IPv4 address")))?;
+    Ok(ResolvedHost {
+        hostname,
+        address: ipv4,
+    })
 }
 
 fn percent_encode(value: &str) -> String {
@@ -280,19 +273,45 @@ impl Helper {
             inner.target = Some(target);
         }
         self.stop_child();
-        match self.launch_and_probe() {
-            Ok(()) => {
-                self.spawn_supervisor();
-                Ok(self.status())
-            }
-            Err(error) => {
-                let mut inner = self.lock();
-                inner.state = ConnectionState::Failed {
-                    message: redact_line(&error.to_string(), &[]),
-                };
-                Err(error)
+        // Establishment-time fallback ONLY: hosts arrive ordered by a
+        // real pre-connect ping (fastest first). The first host whose
+        // launch + real proxy probe succeeds becomes the session's one
+        // fixed host — the engine config contains no urltest, so the
+        // exit IP cannot change and live connections are never killed
+        // by a host switch mid-session.
+        let attempts = self
+            .lock()
+            .target
+            .as_ref()
+            .map_or(0, |target| target.hostnames.len());
+        let mut last_error: Option<Error> = None;
+        for attempt in 0..attempts {
+            match self.launch_and_probe() {
+                Ok(()) => {
+                    self.spawn_supervisor();
+                    return Ok(self.status());
+                }
+                Err(error) => {
+                    last_error = Some(error);
+                    self.stop_child();
+                    if attempt + 1 < attempts {
+                        // Rotate so the next launch tries the next host;
+                        // a success leaves it first, fixed for restarts.
+                        let mut inner = self.lock();
+                        if let Some(target) = inner.target.as_mut() {
+                            target.hostnames.rotate_left(1);
+                        }
+                    }
+                }
             }
         }
+        let error =
+            last_error.unwrap_or_else(|| Error::Validation("no proxy host to connect to".into()));
+        let mut inner = self.lock();
+        inner.state = ConnectionState::Failed {
+            message: redact_line(&error.to_string(), &[]),
+        };
+        Err(error)
     }
 
     fn disconnect(&self) -> HelperStatus {
@@ -334,14 +353,19 @@ impl Helper {
     }
 
     fn launch_and_probe(&self) -> Result<()> {
-        let (hostnames, creds, allow_lan, want_kill_switch) = {
+        let (hostname, creds, allow_lan, want_kill_switch) = {
             let inner = self.lock();
             let target = inner
                 .target
                 .as_ref()
                 .ok_or_else(|| Error::Helper("no connect target".into()))?;
+            let hostname = target
+                .hostnames
+                .first()
+                .ok_or_else(|| Error::Validation("no proxy host".into()))?
+                .clone();
             (
-                target.hostnames.clone(),
+                hostname,
                 target.creds.clone(),
                 target.allow_lan,
                 target.kill_switch,
@@ -370,7 +394,7 @@ impl Helper {
             drop(guard); // kill-switch guard implements Drop on Windows
         }
 
-        let resolved = resolve_hosts(&hostnames)?;
+        let resolved = resolve_host(&hostname)?;
         let config = build_config(
             &resolved,
             &creds,
@@ -490,13 +514,9 @@ impl Helper {
             inner.job = job;
         }
 
-        let first_host = hostnames
-            .first()
-            .ok_or_else(|| Error::Validation("no proxy host".into()))?
-            .clone();
-        let public_ip = self
-            .runtime
-            .block_on(probe_public_ip(&first_host, &creds))?;
+        // Probe through the same fixed host the engine uses, so the
+        // reported public IP is the session's real exit IP.
+        let public_ip = self.runtime.block_on(probe_public_ip(&hostname, &creds))?;
         let mut inner = self.lock();
         inner.state = ConnectionState::Connected { public_ip };
         Ok(())
@@ -545,6 +565,7 @@ impl Helper {
                 helper.stop_child();
                 std::thread::sleep(Duration::from_millis(250));
                 if helper.launch_and_probe().is_err() {
+                    helper.stop_child();
                     std::thread::sleep(Duration::from_secs(2));
                 }
             }

@@ -20,17 +20,11 @@ fn config_matches_golden_fixture() {
         log_path: PathBuf::from(r"C:\ProgramData\WindBro\engine.log"),
         cache_path: PathBuf::from(r"C:\ProgramData\WindBro\cache.db"),
     };
-    let hosts = vec![
-        ResolvedHost {
-            hostname: "ams-001.windscribe.com".into(),
-            address: "203.0.113.10".parse().expect("ip"),
-        },
-        ResolvedHost {
-            hostname: "ams-002.windscribe.com".into(),
-            address: "203.0.113.10".parse().expect("ip"),
-        },
-    ];
-    let actual = build_config(&hosts, &creds, &options).expect("config");
+    let host = ResolvedHost {
+        hostname: "ams-001.windscribe.com".into(),
+        address: "203.0.113.10".parse().expect("ip"),
+    };
+    let actual = build_config(&host, &creds, &options).expect("config");
     let golden: serde_json::Value =
         serde_json::from_str(include_str!("golden_singbox_config.json")).expect("golden json");
     assert_eq!(actual, golden);
