@@ -370,9 +370,17 @@ impl WindscribeApi {
                 let message = as_str(obj.get("errorMessage"))
                     .unwrap_or("unknown API error")
                     .to_owned();
+                let description = as_str(obj.get("errorDescription"))
+                    .unwrap_or_default()
+                    .to_owned();
+                let combined = if description.trim().is_empty() || description == message {
+                    message
+                } else {
+                    format!("{message}: {description}")
+                };
                 return Err(Error::Api {
                     code: Some(code.to_string().trim_matches('"').to_owned()),
-                    message: clean_display(&message, 300),
+                    message: clean_display(&combined, 300),
                 });
             }
             if let Some(data) = obj.get("data") {

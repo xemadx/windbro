@@ -16,7 +16,7 @@
           "msftncsi.com",
           "windscribe.com"
         ],
-        "server": "dns-remote"
+        "server": "dns-direct"
       },
       {
         "action": "route",
@@ -33,6 +33,10 @@
         "server": "1.1.1.1",
         "tag": "dns-remote",
         "type": "https"
+      },
+      {
+        "tag": "dns-direct",
+        "type": "local"
       },
       {
         "inet4_range": "198.18.0.0/15",
@@ -92,14 +96,10 @@
   ],
   "route": {
     "auto_detect_interface": true,
-    "default_domain_resolver": "dns-remote",
+    "default_domain_resolver": "dns-direct",
     "final": "proxy",
     "find_process": true,
     "rules": [
-      {
-        "action": "hijack-dns",
-        "port": 53
-      },
       {
         "action": "route",
         "outbound": "direct",
@@ -112,6 +112,20 @@
         "action": "route",
         "ip_is_private": true,
         "outbound": "direct"
+      },
+      {
+        "action": "hijack-dns",
+        "network": "udp",
+        "port": 53
+      },
+      {
+        "action": "reject",
+        "network": "tcp",
+        "port": 53
+      },
+      {
+        "action": "reject",
+        "ip_version": 6
       },
       {
         "action": "reject",

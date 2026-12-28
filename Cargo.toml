@@ -1,11 +1,10 @@
 [package]
 name = "windbro"
-version = "2.0.0-beta.7"
+version = "2.0.0-beta.8"
 edition = "2024"
 rust-version = "1.85"
 license = "GPL-3.0-or-later"
 description = "Unofficial Windscribe HTTPS-proxy client for Windows, written in Rust"
-homepage = "https://github.com/xemadx/windbro"
 repository = "https://github.com/xemadx/windbro"
 
 [lib]

@@ -6,17 +6,62 @@ use crate::ipc::{HelperRequest, HelperResponse, HelperStatus};
 use crate::models::{AuthToken, DataCenter, SessionInfo};
 use crate::platform::HelperClient;
 use crate::redact::redact_line;
+use crate::state::ConnectionState;
 use crate::storage::{AppPaths, Settings};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-/// Shared application service.
+struct ServiceCore {
+    helper: Mutex<Option<Arc<HelperClient>>>,
+    launch_lock: Mutex<()>,
+    /// Bumped on manual disconnect/exit: any `connect` started before the
+    /// bump aborts before touching the helper (even if UAC was open).
+    connect_epoch: AtomicU64,
+    /// Serializes the final Connect/Disconnect pipe requests so a manual
+    /// Disconnect can never be followed by an older in-flight Connect.
+    action_lock: tokio::sync::Mutex<()>,
+}
+
+impl Drop for ServiceCore {
+    fn drop(&mut self) {
+        let client = match self.helper.get_mut() {
+            Ok(guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        };
+        if let Some(client) = client {
+            cleanup_helper_client(&client);
+        }
+    }
+}
+
+/// Gracefully asks a helper to shut down, then guarantees it is gone (and
+/// therefore sing-box via its Job Object and WFP rules via the dynamic
+/// session are gone) even if the helper stopped answering IPC.
+fn cleanup_helper_client(client: &HelperClient) {
+    let _ = client.request_with_timeout(&HelperRequest::Shutdown, Duration::from_millis(1500));
+    if client.is_running() {
+        client.terminate_process();
+    }
+}
+
+/// Shared application service. Cheap to clone; safe to call from UI futures.
 #[derive(Clone)]
 pub struct Service {
     api: WindscribeApi,
     paths: AppPaths,
     settings: Arc<Mutex<Settings>>,
-    helper: Arc<Mutex<Option<HelperClient>>>,
+    core: Arc<ServiceCore>,
+}
+
+const fn disconnected_status() -> HelperStatus {
+    HelperStatus {
+        state: ConnectionState::Disconnected,
+        label: None,
+        kill_switch_active: false,
+        restarts: 0,
+    }
 }
 
 impl Service {
@@ -28,7 +73,12 @@ impl Service {
             api: WindscribeApi::new()?,
             paths,
             settings: Arc::new(Mutex::new(settings)),
-            helper: Arc::new(Mutex::new(None)),
+            core: Arc::new(ServiceCore {
+                helper: Mutex::new(None),
+                launch_lock: Mutex::new(()),
+                connect_epoch: AtomicU64::new(0),
+                action_lock: tokio::sync::Mutex::new(()),
+            }),
         })
     }
 
@@ -127,46 +177,103 @@ impl Service {
         best
     }
 
-    fn helper_request(&self, request: &HelperRequest) -> Result<HelperStatus> {
-        let mut guard = match self.helper.lock() {
-            Ok(guard) => guard,
+    fn helper_snapshot(&self) -> Option<Arc<HelperClient>> {
+        match self.core.helper.lock() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn clear_helper_if_same(&self, client: &Arc<HelperClient>) {
+        let mut guard = match self.core.helper.lock() {
+            Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if guard.is_none() {
-            *guard = Some(crate::platform::launch_helper()?);
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, client)) {
+            *guard = None;
         }
-        let client = guard
-            .as_ref()
-            .ok_or_else(|| Error::Helper("helper client missing".into()))?;
-        match client.request(request)? {
+    }
+
+    fn ensure_helper_blocking(&self) -> Result<Arc<HelperClient>> {
+        let _launch_guard = match self.core.launch_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(existing) = self.helper_snapshot() {
+            if existing.is_running() {
+                return Ok(existing);
+            }
+            self.clear_helper_if_same(&existing);
+        }
+        let client = Arc::new(crate::platform::launch_helper()?);
+        {
+            let mut guard = match self.core.helper.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            *guard = Some(Arc::clone(&client));
+        }
+        Ok(client)
+    }
+
+    fn send_helper_request(
+        client: &HelperClient,
+        request: &HelperRequest,
+        timeout: Duration,
+    ) -> Result<HelperStatus> {
+        match client.request_with_timeout(request, timeout)? {
             HelperResponse::Ok { status } => Ok(status),
             HelperResponse::Error { message } => Err(Error::Helper(message)),
         }
     }
 
-    /// Connects to a data center through the elevated helper.
+    /// Starts connecting to a data center. Returns as soon as the helper
+    /// accepts the job (in `Connecting` state) so the UI is never blocked;
+    /// `status()` polling reports `Connected` or `Failed`.
     pub async fn connect(&self, server: DataCenter) -> Result<HelperStatus> {
+        let epoch = self.core.connect_epoch.load(Ordering::SeqCst);
         let hash = self
             .stored_session()
             .ok_or_else(|| Error::Validation("not signed in".into()))?;
         let settings = self.settings();
         let label = format!("{} — {}", server.country_name, server.display_name());
-        // Pick the session's single fixed host by a real TLS-handshake
-        // ping BEFORE connecting. There is no urltest in the engine
-        // config, so this host (and the exit IP) stays fixed for the
-        // whole session; the remaining hosts are only fallbacks while
-        // the connection is being established. The app's own traffic
-        // bypasses the tunnel (process_path rule), so these pings are
-        // direct even when switching servers while connected. Pings run
-        // concurrently with the credentials fetch so host selection adds
-        // no serial delay to the click.
+
         let hostnames = server.hostnames();
-        let (creds, pings) = tokio::join!(
-            self.api.get_credentials(&hash),
-            crate::ping::ping_many(hostnames.clone())
-        );
+        let ping_fut = {
+            let hostnames = hostnames.clone();
+            async move {
+                tokio::time::timeout(
+                    Duration::from_millis(3500),
+                    crate::ping::ping_many(hostnames.clone()),
+                )
+                .await
+                .unwrap_or_else(|_| vec![None; hostnames.len()])
+            }
+        };
+        let (creds, pings) = tokio::join!(self.api.get_credentials(&hash), ping_fut);
         let creds = creds?;
+
+        // Cancelled while fetching credentials or pinging?
+        if self.core.connect_epoch.load(Ordering::SeqCst) != epoch {
+            return Ok(disconnected_status());
+        }
+
         let hostnames = crate::ping::order_hosts_by_ping(hostnames, &pings);
+        let service = self.clone();
+        let client = tokio::task::spawn_blocking(move || service.ensure_helper_blocking())
+            .await
+            .map_err(|e| Error::Helper(format!("helper launch task failed: {e}")))??;
+
+        // Cancelled while the UAC prompt / helper startup was showing?
+        if self.core.connect_epoch.load(Ordering::SeqCst) != epoch {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ =
+                    client.request_with_timeout(&HelperRequest::Disconnect, Duration::from_secs(3));
+            })
+            .await;
+            return Ok(disconnected_status());
+        }
+
         let request = HelperRequest::Connect {
             hostnames,
             creds,
@@ -174,10 +281,18 @@ impl Service {
             kill_switch: settings.kill_switch,
             label,
         };
-        let service = self.clone();
-        let status = tokio::task::spawn_blocking(move || service.helper_request(&request))
+        let status = {
+            let _action_guard = self.core.action_lock.lock().await;
+            if self.core.connect_epoch.load(Ordering::SeqCst) != epoch {
+                return Ok(disconnected_status());
+            }
+            tokio::task::spawn_blocking(move || {
+                Self::send_helper_request(client.as_ref(), &request, Duration::from_secs(5))
+            })
             .await
-            .map_err(|e| Error::Helper(format!("helper task failed: {e}")))??;
+            .map_err(|e| Error::Helper(format!("helper task failed: {e}")))??
+        };
+
         let _ = self.update_settings(|settings| {
             settings.last_server_id = Some(server.id);
             settings.recent.retain(|id| *id != server.id);
@@ -187,51 +302,96 @@ impl Service {
         Ok(status)
     }
 
-    /// Disconnects the tunnel.
+    /// Disconnects the tunnel and removes kill-switch rules. Guaranteed:
+    /// if the helper fails to answer within 4s, the helper process is
+    /// terminated, which closes its Job Object (killing sing-box) and its
+    /// dynamic WFP session (removing kill-switch filters).
     pub async fn disconnect(&self) -> Result<HelperStatus> {
-        // Never launch (and UAC-prompt for) a helper just to disconnect.
-        let has_helper = match self.helper.lock() {
-            Ok(guard) => guard.is_some(),
-            Err(poisoned) => poisoned.into_inner().is_some(),
+        self.core.connect_epoch.fetch_add(1, Ordering::SeqCst);
+        let Some(client) = self.helper_snapshot() else {
+            return Ok(disconnected_status());
         };
-        if !has_helper {
-            return Ok(HelperStatus {
-                state: crate::state::ConnectionState::Disconnected,
-                label: None,
-                kill_switch_active: false,
-                restarts: 0,
-            });
-        }
-        let service = self.clone();
-        tokio::task::spawn_blocking(move || service.helper_request(&HelperRequest::Disconnect))
+        let result = {
+            let _action_guard = self.core.action_lock.lock().await;
+            let service = self.clone();
+            let client_for_stop = Arc::clone(&client);
+            tokio::task::spawn_blocking(move || {
+                let res = Self::send_helper_request(
+                    client_for_stop.as_ref(),
+                    &HelperRequest::Disconnect,
+                    Duration::from_secs(4),
+                );
+                if res.is_err() {
+                    if client_for_stop.is_running() {
+                        client_for_stop.terminate_process();
+                    }
+                    service.clear_helper_if_same(&client_for_stop);
+                }
+                res
+            })
             .await
-            .map_err(|e| Error::Helper(format!("helper task failed: {e}")))?
+        };
+
+        match result {
+            Ok(Ok(status)) => Ok(status),
+            _ => Ok(disconnected_status()),
+        }
     }
 
-    /// Current helper status, without launching the helper.
+    /// Current helper status without launching the helper. Never overlaps
+    /// unboundedly: each probe has a 2.5s hard timeout and runs off-thread.
     pub async fn status(&self) -> Option<HelperStatus> {
-        let has_helper = match self.helper.lock() {
-            Ok(guard) => guard.is_some(),
-            Err(poisoned) => poisoned.into_inner().is_some(),
-        };
-        if !has_helper {
-            return None;
-        }
+        let client = self.helper_snapshot()?;
         let service = self.clone();
-        tokio::task::spawn_blocking(move || service.helper_request(&HelperRequest::Status))
-            .await
+        tokio::task::spawn_blocking(move || {
+            if !client.is_running() {
+                service.clear_helper_if_same(&client);
+                return Some(HelperStatus {
+                    state: ConnectionState::Failed {
+                        message: "tunnel background service stopped".into(),
+                    },
+                    label: None,
+                    kill_switch_active: false,
+                    restarts: 0,
+                });
+            }
+            Self::send_helper_request(
+                client.as_ref(),
+                &HelperRequest::Status,
+                Duration::from_millis(2500),
+            )
             .ok()
-            .and_then(std::result::Result::ok)
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    /// Stops the tunnel and shuts down the elevated helper. Safe to await
+    /// before closing the UI window.
+    pub async fn shutdown(&self) {
+        self.core.connect_epoch.fetch_add(1, Ordering::SeqCst);
+        let _ = self.disconnect().await;
+        let client = {
+            let mut guard = match self.core.helper.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.take()
+        };
+        if let Some(client) = client {
+            let _ = tokio::task::spawn_blocking(move || cleanup_helper_client(&client)).await;
+        }
     }
 
     /// Signs out locally and server-side; local state is cleared even if the
-    /// server call fails, and that failure is reported.
+    /// server call fails, and that failure is ignored for sign-out success.
     pub async fn sign_out(&self) -> Result<()> {
         let _ = self.disconnect().await;
         let hash = self.stored_session();
         self.paths.clear_session()?;
         if let Some(hash) = hash {
-            self.api.delete_session(&hash).await?;
+            let _ = self.api.delete_session(&hash).await;
         }
         Ok(())
     }
@@ -245,7 +405,17 @@ impl Service {
             "== UI log ==".into(),
         ];
         lines.extend(ui_log.iter().map(|line| redact_line(line, &[])));
-        let engine_log = crate::platform::protected_data_dir()?.join("engine.log");
+        let data_dir = crate::platform::protected_data_dir()?;
+        let helper_log_path = data_dir.join("helper.log");
+        if let Ok(text) = std::fs::read_to_string(&helper_log_path) {
+            lines.push(String::new());
+            lines.push("== helper log (tail) ==".into());
+            let tail: Vec<&str> = text.lines().rev().take(80).collect();
+            for line in tail.iter().rev() {
+                lines.push(redact_line(line, &[]));
+            }
+        }
+        let engine_log = data_dir.join("engine.log");
         if let Ok(text) = std::fs::read_to_string(&engine_log) {
             lines.push(String::new());
             lines.push("== engine log (tail) ==".into());

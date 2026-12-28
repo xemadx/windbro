@@ -127,17 +127,14 @@ pub fn build_config(
     real_dns.sort();
     real_dns.dedup();
 
-    let mut rules: Vec<Value> = vec![
-        json!({ "port": 53, "action": "hijack-dns" }),
-        json!({
-            "process_path": [
-                options.app_path.to_string_lossy(),
-                options.engine_path.to_string_lossy()
-            ],
-            "action": "route",
-            "outbound": "direct"
-        }),
-    ];
+    let mut rules: Vec<Value> = vec![json!({
+        "process_path": [
+            options.app_path.to_string_lossy(),
+            options.engine_path.to_string_lossy()
+        ],
+        "action": "route",
+        "outbound": "direct"
+    })];
     if options.allow_lan {
         rules.push(json!({
             "ip_is_private": true,
@@ -145,6 +142,9 @@ pub fn build_config(
             "outbound": "direct"
         }));
     }
+    rules.push(json!({ "network": "udp", "port": 53, "action": "hijack-dns" }));
+    rules.push(json!({ "network": "tcp", "port": 53, "action": "reject" }));
+    rules.push(json!({ "ip_version": 6, "action": "reject" }));
     rules.push(json!({ "network": "udp", "action": "reject" }));
 
     Ok(json!({
@@ -156,11 +156,12 @@ pub fn build_config(
         "dns": {
             "servers": [
                 { "type": "https", "tag": "dns-remote", "server": "1.1.1.1", "detour": "proxy" },
+                { "type": "local", "tag": "dns-direct" },
                 { "type": "fakeip", "tag": "dns-fake", "inet4_range": "198.18.0.0/15" }
             ],
             "rules": [
                 { "query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR" },
-                { "domain_suffix": real_dns, "action": "route", "server": "dns-remote" },
+                { "domain_suffix": real_dns, "action": "route", "server": "dns-direct" },
                 { "query_type": ["A"], "action": "route", "server": "dns-fake", "rewrite_ttl": 60 }
             ],
             "final": "dns-remote",
@@ -182,7 +183,7 @@ pub fn build_config(
             "final": "proxy",
             "auto_detect_interface": true,
             "find_process": true,
-            "default_domain_resolver": "dns-remote"
+            "default_domain_resolver": "dns-direct"
         },
         "experimental": {
             "cache_file": {
@@ -263,6 +264,21 @@ mod tests {
             .expect("config");
         assert!(on.to_string().contains("ip_is_private"));
         assert!(!off.to_string().contains("ip_is_private"));
+    }
+
+    #[test]
+    fn dns_hijacks_udp_only_and_ncsi_uses_direct_dns() {
+        let cfg = build_config(&host("ams-001.windscribe.com"), &creds(), &options(true))
+            .expect("config");
+        let rules = cfg["route"]["rules"].as_array().expect("rules");
+        let udp_hijack = rules.iter().any(|r| {
+            r.get("action") == Some(&serde_json::json!("hijack-dns"))
+                && r.get("network") == Some(&serde_json::json!("udp"))
+        });
+        assert!(udp_hijack, "UDP 53 must be hijacked");
+        assert_eq!(cfg["dns"]["servers"][1]["tag"], "dns-direct");
+        assert_eq!(cfg["dns"]["servers"][1]["type"], "local");
+        assert_eq!(cfg["dns"]["rules"][1]["server"], "dns-direct");
     }
 
     #[test]

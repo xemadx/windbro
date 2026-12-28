@@ -122,7 +122,40 @@ jobs:
           }
           $exe = Get-Item "$stage/Badban.exe"
           Write-Host "Badban.exe size: $($exe.Length) bytes"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Badban-2.0.0-beta.7-portable-x64.zip" -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Badban-2.0.0-beta.8-portable-x64.zip" -Force
+
+      - name: Real engine startup smoke (DNS + TUN creation)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cfg = Get-Content tests/golden_singbox_config.json -Raw | ConvertFrom-Json
+          $stage = Resolve-Path "dist/Badban"
+          $cfg.log.output = "$PWD\dist\smoke-engine.log"
+          $cfg.experimental.cache_file.path = "$PWD\dist\smoke-cache.db"
+          $cfg.route.rules[0].process_path = @("$stage\Badban.exe", "$stage\engine\sing-box.exe")
+          $cfg.inbounds[0].interface_name = "BadbanSmoke"
+          $tmp = "$env:RUNNER_TEMP\badban-smoke-config.json"
+          $json = $cfg | ConvertTo-Json -Depth 20
+          [IO.File]::WriteAllText($tmp, $json, [Text.UTF8Encoding]::new($false))
+          $proc = Start-Process "$stage\engine\sing-box.exe" -ArgumentList "run","-c",$tmp `
+            -WorkingDirectory "$stage\engine" -PassThru `
+            -RedirectStandardError "$env:RUNNER_TEMP\sb-smoke-err.txt" `
+            -RedirectStandardOutput "$env:RUNNER_TEMP\sb-smoke-out.txt"
+          try {
+            Start-Sleep -Seconds 8
+            if ($proc.HasExited) {
+              Get-Content "$env:RUNNER_TEMP\sb-smoke-err.txt" -ErrorAction SilentlyContinue
+              Get-Content "$env:RUNNER_TEMP\sb-smoke-out.txt" -ErrorAction SilentlyContinue
+              Get-Content "$PWD\dist\smoke-engine.log" -ErrorAction SilentlyContinue
+              throw "sing-box exited during startup smoke"
+            }
+            $adapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "BadbanSmoke*" }
+            if (-not $adapter) { throw "TUN adapter not created during startup smoke" }
+            Write-Host "sing-box runtime startup smoke ok (TUN adapter present)"
+          } finally {
+            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+            Start-Sleep -Seconds 2
+            ipconfig /flushdns | Out-Null
+          }
 
       - name: Install NSIS (pinned)
         run: |
@@ -133,14 +166,14 @@ jobs:
       - name: Build NSIS installer
         run: |
           makensis /VERSION
-          makensis /DSTAGE_DIR="$PWD\dist\Badban" /DOUT_FILE="$PWD\dist\Badban-2.0.0-beta.7-setup-x64.exe" installer\windbro.nsi
+          makensis /DSTAGE_DIR="$PWD\dist\Badban" /DOUT_FILE="$PWD\dist\Badban-2.0.0-beta.8-setup-x64.exe" installer\windbro.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 
       - name: Smoke test silent install and uninstall
         run: |
           $ErrorActionPreference = "Stop"
           $installDir = Join-Path $env:RUNNER_TEMP "BadbanSmoke"
-          $setup = Resolve-Path "dist/Badban-2.0.0-beta.7-setup-x64.exe"
+          $setup = Resolve-Path "dist/Badban-2.0.0-beta.8-setup-x64.exe"
           $proc = Start-Process $setup -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "installer exited $($proc.ExitCode)" }
           foreach ($file in @("Badban.exe", "engine\sing-box.exe", "engine\libcronet.dll", "engine\wintun.dll", "uninstall.exe")) {
@@ -253,8 +286,8 @@ jobs:
         with:
           name: windbro-windows-x64
           path: |
-            dist/Badban-2.0.0-beta.7-setup-x64.exe
-            dist/Badban-2.0.0-beta.7-portable-x64.zip
+            dist/Badban-2.0.0-beta.8-setup-x64.exe
+            dist/Badban-2.0.0-beta.8-portable-x64.zip
             dist/SHA256SUMS
             dist/gui-screenshot.png
           if-no-files-found: error

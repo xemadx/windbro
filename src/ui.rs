@@ -1,9 +1,12 @@
 //! Dioxus Desktop UI — 100% Rust (RSX), no hand-written JavaScript.
 //!
-//! Persian RTL by default with an English toggle, real flag SVGs, slider
-//! captcha, server search/ping/favorites, tray with close-to-tray, and a
-//! status that only shows Connected after the helper's real proxy probe.
+//! Persian RTL by default with an English toggle, real country flags, a
+//! native slider + draggable piece captcha, clean circular power button,
+//! non-blocking server pings, explicit exit, and honest connection status.
 
+#![allow(clippy::large_types_passed_by_value)]
+
+use crate::error::Error;
 use crate::flags::flag_svg;
 use crate::i18n::Language;
 use crate::ipc::HelperStatus;
@@ -27,26 +30,33 @@ use std::time::{Duration, Instant};
 const FONT_CSS: &str = include_str!("../assets/fonts.css");
 const STYLE_CSS: &str = include_str!("../assets/style.css");
 const LOGO_B64: &str = include_str!("../assets/logo.b64.txt");
-/// Captcha stage width in CSS pixels; Windscribe's coordinate space is 221.
-const CAPTCHA_STAGE_WIDTH: f64 = 368.0;
+/// Captcha stage width in CSS pixels. Fits min window width (420px) with margin.
+const CAPTCHA_STAGE_WIDTH: f64 = 332.0;
 const CAPTCHA_SPACE: f64 = 221.0;
+const MAX_TRAIL: usize = 50;
+
+const POWER_SVG: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M6.3 6.6a8 8 0 1 0 11.4 0"/></svg>"#;
+const EXIT_SVG: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/></svg>"#;
+const SEARCH_SVG: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m16.5 16.5 4.5 4.5"/></svg>"#;
 
 /// Launches the desktop UI.
 pub fn launch() {
-    launch_sized(500.0, 780.0);
+    launch_sized(480.0, 800.0);
 }
 
 fn launch_sized(width: f64, height: f64) {
     let window = WindowBuilder::new()
-        .with_title("Badban — بادبان")
+        .with_title("بادبان — Badban")
         .with_inner_size(LogicalSize::new(width, height))
-        .with_min_inner_size(LogicalSize::new(420.0, 620.0))
+        .with_min_inner_size(LogicalSize::new(420.0, 660.0))
         .with_resizable(true);
     let mut config = Config::new()
         .with_window(window)
         .with_menu(None)
-        .with_close_behaviour(WindowCloseBehaviour::WindowHides)
-        .with_background_color((7, 11, 22, 255))
+        // Closing the window quits the app cleanly instead of leaving a
+        // hidden tunnel running in the tray.
+        .with_close_behaviour(WindowCloseBehaviour::WindowCloses)
+        .with_background_color((8, 14, 27, 255))
         .with_tray_icon_show_window_on_click(true);
     if let Some(icon) = app_icon() {
         config = config.with_icon(icon);
@@ -56,19 +66,18 @@ fn launch_sized(width: f64, height: f64) {
         .launch(App);
 }
 
-/// Demo scene requested via `--demo <scene>` (CI screenshots only;
-/// compiled in only with the `demo` feature, never in releases).
+// ---------------------------------------------------------------------------
+// Demo scenes (CI screenshots only; never compiled into release builds)
+// ---------------------------------------------------------------------------
+
 #[cfg(feature = "demo")]
 static DEMO_SCENE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Launches the UI in a fake-data demo scene for screenshots.
-/// No network, no credentials, no helper: every value is invented
-/// and the UI carries a visible demo label.
 #[cfg(feature = "demo")]
 pub fn launch_demo(scene: String) {
     let _ = DEMO_SCENE.set(scene);
-    // Fits CI runner working areas so screenshots show the whole app.
-    launch_sized(520.0, 720.0);
+    launch_sized(480.0, 800.0);
 }
 
 #[cfg(feature = "demo")]
@@ -161,12 +170,12 @@ const fn demo_servers() -> Vec<DataCenter> {
 }
 
 #[cfg(feature = "demo")]
-#[allow(clippy::unnecessary_wraps)] // non-demo stub below returns None
+#[allow(clippy::unnecessary_wraps)]
 fn demo_session() -> Option<SessionInfo> {
     Some(SessionInfo {
         auth_hash: zeroize::Zeroizing::new("demo".into()),
-        username: "demo-user".into(),
-        is_premium: true,
+        username: "emad".into(),
+        is_premium: false,
         loc_hash: None,
         traffic_used: 0,
         traffic_max: -1,
@@ -180,10 +189,10 @@ const fn demo_session() -> Option<SessionInfo> {
 }
 
 #[cfg(feature = "demo")]
-#[allow(clippy::unnecessary_wraps)] // non-demo stub below returns None
+#[allow(clippy::unnecessary_wraps)]
 fn demo_captcha() -> Option<Captcha> {
     Some(Captcha {
-        top: 54,
+        top: 60,
         background_b64: include_str!("../assets/demo-captcha-bg.b64.txt")
             .trim()
             .to_owned(),
@@ -200,20 +209,20 @@ const fn demo_captcha() -> Option<Captcha> {
 
 #[cfg(feature = "demo")]
 fn demo_status(scene: Option<&str>) -> Option<HelperStatus> {
-    let label = Some("Netherlands — Amsterdam – Canal".to_owned());
+    let label = Some("Netherlands — Amsterdam".to_owned());
     match scene {
         Some("main-connected") => Some(HelperStatus {
             state: ConnectionState::Connected {
-                public_ip: Some("203.0.113.7".into()),
+                public_ip: Some("198.44.142.207".into()),
             },
             label,
-            kill_switch_active: true,
+            kill_switch_active: false,
             restarts: 0,
         }),
         Some("reconnecting") => Some(HelperStatus {
             state: ConnectionState::Reconnecting,
             label,
-            kill_switch_active: true,
+            kill_switch_active: false,
             restarts: 1,
         }),
         Some("main-disconnected" | "servers-ping" | "settings") => Some(HelperStatus {
@@ -233,7 +242,10 @@ const fn demo_status(_scene: Option<&str>) -> Option<HelperStatus> {
 
 #[cfg(feature = "demo")]
 fn demo_pings(scene: Option<&str>) -> HashMap<i64, Option<u32>> {
-    if matches!(scene, Some("servers-ping" | "main-connected" | "settings")) {
+    if matches!(
+        scene,
+        Some("servers-ping" | "main-connected" | "settings" | "main-disconnected" | "reconnecting")
+    ) {
         [
             (1, Some(84)),
             (2, Some(112)),
@@ -254,7 +266,6 @@ fn demo_pings(_scene: Option<&str>) -> HashMap<i64, Option<u32>> {
     HashMap::new()
 }
 
-/// App/window/tray icon: the Badban logo, embedded as raw RGBA.
 fn app_icon() -> Option<dioxus::desktop::tao::window::Icon> {
     const SIZE: u32 = 64;
     let rgba = include_bytes!("../assets/logo-64.rgba").to_vec();
@@ -270,53 +281,91 @@ fn tray_icon() -> Option<dioxus::desktop::trayicon::Icon> {
     .ok()
 }
 
-/// Optimistic click feedback, set synchronously in the click handler.
-///
-/// Set before any async work, so the status card reacts the instant the
-/// user clicks instead of when the helper finally answers (UAC plus
-/// engine start plus a real probe can take seconds). It is also the
-/// debounce guard: while a pending action exists, further
-/// connect/disconnect clicks are ignored rather than queued.
-#[derive(Clone, Copy, PartialEq, Eq)]
+// ---------------------------------------------------------------------------
+// State & pure helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Pending {
     Connecting,
     Disconnecting,
 }
 
-/// One-shot result flash on the power button + hero card: green tick and
-/// halo the moment a connection lands, red cross and halo the moment it
-/// drops, then back to the normal white button. Cleared by a timer in
-/// the completion handler; never blocks the click.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Flash {
     On,
     Off,
 }
 
-/// Toggle-switch knob position, derived *only* from the real
-/// pending/helper state — there is no separate local toggle state
-/// that could desync ("گیج نزنه"): rapid clicks are debounced by
-/// `pending`, and the knob always shows where the connection
-/// actually is: off, in-between (connecting/reconnecting/
-/// disconnecting), or on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TogglePos {
-    Off,
-    Mid,
-    On,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LoginStep {
+    Credentials,
+    Captcha,
 }
 
-const fn toggle_position(
-    pending: Option<Pending>,
-    state: &ConnectionState,
-    connected: bool,
-) -> TogglePos {
-    match pending {
-        Some(_) => TogglePos::Mid,
-        None if connected => TogglePos::On,
-        None if state.is_busy() => TogglePos::Mid,
-        None => TogglePos::Off,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PowerVisual {
+    Off,
+    On,
+    Connecting,
+    Stopping,
+}
+
+fn power_visual(pending: Option<Pending>, state: &ConnectionState, connected: bool) -> PowerVisual {
+    if pending == Some(Pending::Disconnecting) {
+        return PowerVisual::Stopping;
     }
+    if pending == Some(Pending::Connecting) || state.is_busy() {
+        return PowerVisual::Connecting;
+    }
+    if connected {
+        PowerVisual::On
+    } else {
+        PowerVisual::Off
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UiSignals {
+    screen: Signal<Screen>,
+    language: Signal<Language>,
+    error: Signal<Option<String>>,
+    notice: Signal<Option<String>>,
+    busy: Signal<bool>,
+    session: Signal<Option<SessionInfo>>,
+    servers: Signal<Vec<DataCenter>>,
+    loading_servers: Signal<bool>,
+    selected_id: Signal<Option<i64>>,
+    username: Signal<String>,
+    password: Signal<String>,
+    two_factor: Signal<String>,
+    show_password: Signal<bool>,
+    needs_2fa: Signal<bool>,
+    secure_token: Signal<Option<String>>,
+    captcha: Signal<Option<Captcha>>,
+    captcha_x: Signal<i64>,
+    captcha_trail: Signal<Vec<(i64, i64)>>,
+    captcha_dragging: Signal<bool>,
+    captcha_grab: Signal<f64>,
+    captcha_origin: Signal<(f64, f64)>,
+    captcha_moved: Signal<bool>,
+    login_step: Signal<LoginStep>,
+    pings: Signal<HashMap<i64, Option<u32>>>,
+    pinging: Signal<bool>,
+    search: Signal<String>,
+    status: Signal<Option<HelperStatus>>,
+    speed: Signal<(f64, f64)>,
+    pending: Signal<Option<Pending>>,
+    flash: Signal<Option<Flash>>,
+    favorites: Signal<Vec<i64>>,
+    allow_lan: Signal<bool>,
+    kill_switch: Signal<bool>,
+    log_lines: Signal<Vec<String>>,
+    show_log: Signal<bool>,
+    show_settings: Signal<bool>,
+    quitting: Signal<bool>,
+    tray_disconnect: Signal<u32>,
+    tray_quit: Signal<bool>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -345,125 +394,703 @@ const fn ping_class(ping: Option<Option<u32>>) -> &'static str {
     }
 }
 
+fn push_trail_pair(trail: &mut Vec<(i64, i64)>, point: (i64, i64)) {
+    trail.push(point);
+    if trail.len() > MAX_TRAIL {
+        let extra = trail.len() - MAX_TRAIL;
+        trail.drain(..extra);
+    }
+}
+
+fn clean_detail(raw: &str) -> String {
+    let mut text = raw.trim();
+    for prefix in [
+        "helper error: ",
+        "tunnel engine error: ",
+        "validation failed: ",
+        "could not reach the Windscribe API: ",
+    ] {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest.trim();
+        }
+    }
+    text.chars().take(220).collect()
+}
+
+/// Maps typed errors to clear, non-scary user messages in the current language.
+fn describe_error(err: &Error, lang: Language) -> String {
+    let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
+    if err.is_two_factor_required() {
+        return match err.api_code() {
+            Some("1341") => t(
+                "کد دو مرحله‌ای اشتباه است؛ کد تازه را وارد کن و دوباره ادامه بده.",
+                "Incorrect 2FA code — enter the current code and continue.",
+            )
+            .to_owned(),
+            _ => t(
+                "این حساب ورود دو مرحله‌ای دارد؛ کد تأیید ۶ رقمی را وارد کن.",
+                "This account uses two-factor authentication — enter your code.",
+            )
+            .to_owned(),
+        };
+    }
+    match err {
+        Error::Api { code, message } => {
+            let lower = message.to_lowercase();
+            if code.as_deref() == Some("703") || lower.contains("consecutive") {
+                t(
+                    "چند بار ورود ناموفق بود؛ چند دقیقه صبر کن و دوباره امتحان کن.",
+                    "Too many failed sign-in attempts — wait a few minutes and retry.",
+                )
+                .to_owned()
+            } else if matches!(code.as_deref(), Some("702" | "401" | "700"))
+                || lower.contains("invalid credentials")
+                || lower.contains("could not log in")
+            {
+                t(
+                    "نام کاربری یا رمز عبور اشتباه است.",
+                    "Wrong username or password.",
+                )
+                .to_owned()
+            } else if lower.contains("captcha") {
+                t(
+                    "پازل امنیتی تأیید نشد.",
+                    "Security puzzle was not accepted.",
+                )
+                .to_owned()
+            } else if message.trim().is_empty() {
+                t("سرور خطایی برگرداند.", "The server returned an error.").to_owned()
+            } else {
+                clean_detail(message)
+            }
+        }
+        Error::Network(_) => t(
+            "ارتباط با سرورهای Windscribe برقرار نشد. اینترنتت را بررسی کن و دوباره امتحان کن.",
+            "Could not reach Windscribe servers. Check your internet and try again.",
+        )
+        .to_owned(),
+        _ => friendly_raw(&err.to_string(), lang),
+    }
+}
+
+fn friendly_raw(raw: &str, lang: Language) -> String {
+    let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
+    let lower = raw.to_lowercase();
+    if lower.contains("cancelled") || lower.contains("superseded") {
+        return String::new();
+    }
+    if lower.contains("declined") || lower.contains("1223") {
+        return t(
+            "مجوز مدیر سیستم (UAC) داده نشد. برای ساخت تونل باید اجازهٔ ادمین را بزنی.",
+            "Administrator permission was declined. Badban needs it to create the tunnel.",
+        )
+        .to_owned();
+    }
+    if lower.contains("http 407") {
+        return t(
+            "احراز هویت پروکسی رد شد. نشست ممکن است منقضی شده یا سرور PRO باشد؛ از حساب خارج و دوباره وارد شو یا سرور دیگری انتخاب کن.",
+            "Proxy authentication failed (HTTP 407). Sign out and back in, or pick another server.",
+        )
+        .to_owned();
+    }
+    if lower.contains("http 403") {
+        return t(
+            "دسترسی به این سرور مجاز نیست (ممکن است سرور PRO روی حساب رایگان باشد). سرور دیگری انتخاب کن.",
+            "This server is not available on your plan — choose another server.",
+        )
+        .to_owned();
+    }
+    if lower.contains("sing-box exited during startup") {
+        let detail = clean_detail(raw);
+        let short = detail
+            .split(" — ")
+            .nth(1)
+            .unwrap_or(&detail)
+            .trim_start_matches("stderr: ");
+        return format!(
+            "{} {}",
+            t(
+                "موتور تونل هنگام شروع خطا داد:",
+                "Tunnel engine failed to start:"
+            ),
+            short
+        );
+    }
+    if lower.contains("integrity") {
+        return t(
+            "فایل موتور سالم نیست یا تغییر کرده؛ نسخهٔ بادبان را دوباره نصب کن.",
+            "Tunnel engine file integrity check failed — reinstall Badban.",
+        )
+        .to_owned();
+    }
+    if lower.contains("did not become ready") || lower.contains("tunnel adapter") {
+        return t(
+            "کارت شبکه مجازی تونل ساخته نشد. از نصب درست موتور و اجازهٔ مدیر مطمئن شو.",
+            "The virtual tunnel adapter did not come up. Check installation and admin rights.",
+        )
+        .to_owned();
+    }
+    if lower.contains("did not start") || lower.contains("timed out") || lower.contains("timeout") {
+        return t(
+            "سرور انتخابی پاسخ نداد؛ اتصال را دوباره امتحان کن یا سرور دیگری انتخاب کن.",
+            "The server did not respond in time — try connecting again or pick another server.",
+        )
+        .to_owned();
+    }
+    clean_detail(raw)
+}
+
+// ---------------------------------------------------------------------------
+// Async actions (regular functions, so any number of buttons can call them)
+// ---------------------------------------------------------------------------
+
+fn quit_app(service: Option<Service>, mut s: UiSignals) {
+    if (s.quitting)() {
+        return;
+    }
+    s.quitting.set(true);
+    spawn(async move {
+        if let Some(service) = service {
+            let _ = tokio::time::timeout(Duration::from_secs(5), service.shutdown()).await;
+        }
+        std::process::exit(0);
+    });
+}
+
+fn disconnect_action(service: Option<&Service>, lang: Language, mut s: UiSignals) {
+    if (s.pending)() == Some(Pending::Disconnecting) {
+        return;
+    }
+    s.pending.set(Some(Pending::Disconnecting));
+    s.error.set(None);
+    s.notice.set(None);
+    let Some(service) = service.cloned() else {
+        s.status.set(None);
+        s.pending.set(None);
+        return;
+    };
+    spawn(async move {
+        match service.disconnect().await {
+            Ok(new_status) => s.status.set(Some(new_status)),
+            Err(err) => s.error.set(Some(describe_error(&err, lang))),
+        }
+        s.pending.set(None);
+        s.flash.set(Some(Flash::Off));
+        spawn(async move {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            s.flash.set(None);
+        });
+    });
+}
+
+fn connect_action(service: Option<&Service>, lang: Language, mut s: UiSignals, server: DataCenter) {
+    if (s.pending)() == Some(Pending::Disconnecting) {
+        return;
+    }
+    if server.pro_only && (s.session)().is_some_and(|info| !info.is_premium) {
+        s.notice.set(Some(
+            lang.pick(
+                "این سرور مخصوص اشتراک پریمیوم (PRO) است؛ یکی از سرورهای رایگان را انتخاب کن.",
+                "This is a PRO server — choose one of your free servers.",
+            )
+            .to_owned(),
+        ));
+        return;
+    }
+    let Some(service) = service.cloned() else {
+        return;
+    };
+    s.pending.set(Some(Pending::Connecting));
+    s.selected_id.set(Some(server.id));
+    s.error.set(None);
+    s.notice.set(None);
+    s.flash.set(None);
+    let mut log = s.log_lines;
+    log.with_mut(|lines| {
+        lines.push(format!("connect requested: {}", server.display_name()));
+    });
+    spawn(async move {
+        match service.connect(server).await {
+            Ok(new_status) => {
+                // Only apply if the user did not cancel while we were working.
+                if (s.pending)() == Some(Pending::Connecting) {
+                    s.status.set(Some(new_status));
+                }
+            }
+            Err(err) => {
+                if (s.pending)() == Some(Pending::Connecting) {
+                    let msg = describe_error(&err, lang);
+                    if !msg.is_empty() {
+                        s.error.set(Some(msg));
+                    }
+                    s.flash.set(Some(Flash::Off));
+                }
+            }
+        }
+        if (s.pending)() == Some(Pending::Connecting) {
+            s.pending.set(None);
+        }
+    });
+}
+
+fn power_click_action(service: Option<&Service>, lang: Language, mut s: UiSignals) {
+    if (s.quitting)() {
+        return;
+    }
+    if (s.pending)() == Some(Pending::Disconnecting) {
+        return;
+    }
+    let current_status = (s.status)();
+    let state = current_status
+        .as_ref()
+        .map_or(ConnectionState::Disconnected, |st| st.state.clone());
+    let starting = (s.pending)() == Some(Pending::Connecting);
+    let should_stop = state.is_connected() || state.is_busy() || starting;
+    if should_stop {
+        disconnect_action(service, lang, s);
+        return;
+    }
+
+    let list = (s.servers)();
+    let premium = (s.session)().is_some_and(|info| info.is_premium);
+    let chosen = (s.selected_id)()
+        .and_then(|id| list.iter().find(|srv| srv.id == id).cloned())
+        .or_else(|| {
+            list.iter()
+                .find(|srv| !srv.pro_only || premium)
+                .or_else(|| list.first())
+                .cloned()
+        });
+    match chosen {
+        Some(server) => connect_action(service, lang, s, server),
+        None => s.error.set(Some(
+            lang.pick(
+                "فهرست سرورها خالی است؛ کمی صبر کن یا تازه‌سازی را بزن.",
+                "Server list is still loading — try refresh.",
+            )
+            .to_owned(),
+        )),
+    }
+}
+
+async fn load_servers_into(service: &Service, lang: Language, mut s: UiSignals) {
+    s.loading_servers.set(true);
+    match service.load_servers().await {
+        Ok((info, list)) => {
+            let premium = info.is_premium;
+            let settings_last = service.settings().last_server_id;
+            s.session.set(Some(info));
+            if (s.selected_id)().is_none() {
+                let pick_id = settings_last
+                    .filter(|id| list.iter().any(|srv| srv.id == *id))
+                    .or_else(|| {
+                        list.iter()
+                            .find(|srv| !srv.pro_only || premium)
+                            .map(|srv| srv.id)
+                    })
+                    .or_else(|| list.first().map(|srv| srv.id));
+                s.selected_id.set(pick_id);
+            }
+            s.servers.set(list);
+        }
+        Err(err) => {
+            s.error.set(Some(describe_error(&err, lang)));
+        }
+    }
+    s.loading_servers.set(false);
+}
+
+fn finish_login(mut s: UiSignals, service: Service, info: SessionInfo, lang: Language) {
+    s.session.set(Some(info));
+    s.password.set(String::new());
+    s.two_factor.set(String::new());
+    s.captcha.set(None);
+    s.secure_token.set(None);
+    s.captcha_trail.set(Vec::new());
+    s.captcha_dragging.set(false);
+    s.captcha_x.set(0);
+    s.login_step.set(LoginStep::Credentials);
+    s.error.set(None);
+    s.notice.set(None);
+    s.busy.set(false);
+    s.screen.set(Screen::Main);
+    spawn(async move {
+        load_servers_into(&service, lang, s).await;
+    });
+}
+
+fn start_credentials_login(service: Option<&Service>, lang: Language, mut s: UiSignals) {
+    if (s.busy)() {
+        return;
+    }
+    let username = (s.username)();
+    let password = (s.password)();
+    if username.trim().is_empty() || password.is_empty() {
+        s.error.set(Some(
+            lang.pick(
+                "نام کاربری و رمز عبور را وارد کن.",
+                "Enter your username and password.",
+            )
+            .to_owned(),
+        ));
+        return;
+    }
+    let Some(service) = service.cloned() else {
+        return;
+    };
+    s.busy.set(true);
+    s.error.set(None);
+    s.notice.set(None);
+
+    spawn(async move {
+        match service.request_auth_token(&username, &password).await {
+            Ok(auth) => {
+                if let Some(cap) = auth.captcha {
+                    s.secure_token.set(auth.token);
+                    s.captcha.set(Some(cap));
+                    s.captcha_x.set(0);
+                    s.captcha_trail.set(Vec::new());
+                    s.login_step.set(LoginStep::Captcha);
+                    s.busy.set(false);
+                    s.notice.set(Some(
+                        lang.pick(
+                            "قطعه را با اسلایدر یا کشیدن تصویر به جای خالی ببر؛ با رها کردن خودکار بررسی می‌شود.",
+                            "Slide the piece into the gap — releasing checks it automatically.",
+                        )
+                        .to_owned(),
+                    ));
+                    return;
+                }
+
+                let two_fa = (s.two_factor)();
+                let two_fa_arg = (!two_fa.trim().is_empty()).then(|| two_fa.trim().to_owned());
+                let result = service
+                    .create_session(
+                        &username,
+                        &password,
+                        auth.token.as_deref(),
+                        None,
+                        None,
+                        None,
+                        two_fa_arg.as_deref(),
+                    )
+                    .await;
+                match result {
+                    Ok(info) => finish_login(s, service, info, lang),
+                    Err(err) => {
+                        if err.is_two_factor_required() {
+                            s.needs_2fa.set(true);
+                        }
+                        s.error.set(Some(describe_error(&err, lang)));
+                        s.busy.set(false);
+                    }
+                }
+            }
+            Err(err) => {
+                if err.is_two_factor_required() {
+                    s.needs_2fa.set(true);
+                }
+                s.error.set(Some(describe_error(&err, lang)));
+                s.busy.set(false);
+            }
+        }
+    });
+}
+
+fn submit_captcha(service: Option<&Service>, lang: Language, mut s: UiSignals) {
+    if (s.busy)() || (s.quitting)() {
+        return;
+    }
+    let Some(service) = service.cloned() else {
+        return;
+    };
+    let Some(cap) = (s.captcha)() else {
+        return;
+    };
+
+    let (bg_w, bg_h) = image_dimensions_b64(&cap.background_b64).unwrap_or((442, 260));
+    let (pw, ph) = image_dimensions_b64(&cap.slider_b64).unwrap_or((120, 140));
+    let geo = CaptchaGeometry::new(bg_w, bg_h, pw, ph, cap.top);
+    let x0 = geo.clamp_x0((s.captcha_x)() as f64);
+    let solution = geo.solution(x0);
+
+    let mut trail = (s.captcha_trail)();
+    if trail.is_empty() {
+        let y = (geo.scene_height + 22.0).round() as i64;
+        trail.push((geo.trail_x(x0), y.clamp(-50, 2000)));
+    }
+    let trail_x: Vec<i64> = trail.iter().map(|p| p.0).collect();
+    let trail_y: Vec<i64> = trail.iter().map(|p| p.1).collect();
+    let token = (s.secure_token)();
+    let username = (s.username)();
+    let password = (s.password)();
+    let two_fa = (s.two_factor)();
+    let two_fa_arg = (!two_fa.trim().is_empty()).then(|| two_fa.trim().to_owned());
+
+    s.busy.set(true);
+    s.captcha_dragging.set(false);
+    s.error.set(None);
+    s.notice.set(None);
+
+    spawn(async move {
+        let result = service
+            .create_session(
+                &username,
+                &password,
+                token.as_deref(),
+                Some(solution),
+                Some(&trail_x),
+                Some(&trail_y),
+                two_fa_arg.as_deref(),
+            )
+            .await;
+        match result {
+            Ok(info) => finish_login(s, service, info, lang),
+            Err(err) if err.is_two_factor_required() => {
+                s.captcha.set(None);
+                s.secure_token.set(None);
+                s.captcha_x.set(0);
+                s.captcha_trail.set(Vec::new());
+                s.needs_2fa.set(true);
+                s.login_step.set(LoginStep::Credentials);
+                s.notice.set(Some(describe_error(&err, lang)));
+                s.busy.set(false);
+            }
+            Err(err) => {
+                // Stay on the captcha step! Only go back to credentials for
+                // 2FA or explicit user Back — never dump the user on page 1
+                // just because a puzzle missed.
+                match service.request_auth_token(&username, &password).await {
+                    Ok(fresh) => {
+                        if let Some(new_cap) = fresh.captcha {
+                            s.captcha.set(Some(new_cap));
+                            if fresh.token.is_some() {
+                                s.secure_token.set(fresh.token);
+                            }
+                            s.captcha_x.set(0);
+                            s.captcha_trail.set(Vec::new());
+                            s.login_step.set(LoginStep::Captcha);
+                            s.notice.set(Some(
+                                lang.pick(
+                                    "پازل قبلی پذیرفته نشد؛ یک کپچای تازه آماده شد، دوباره بکش.",
+                                    "That puzzle missed — a fresh one is ready below.",
+                                )
+                                .to_owned(),
+                            ));
+                        } else {
+                            s.captcha.set(None);
+                            s.secure_token.set(fresh.token);
+                            s.login_step.set(LoginStep::Credentials);
+                            s.notice.set(Some(
+                                lang.pick(
+                                    "کپچا دیگر لازم نیست؛ دوباره دکمهٔ ورود را بزن.",
+                                    "Captcha is no longer required — press Sign in again.",
+                                )
+                                .to_owned(),
+                            ));
+                        }
+                    }
+                    Err(refresh_err) => {
+                        // Keep existing puzzle and offer manual refresh button.
+                        s.error.set(Some(format!(
+                            "{} — {}",
+                            describe_error(&err, lang),
+                            describe_error(&refresh_err, lang)
+                        )));
+                    }
+                }
+                s.busy.set(false);
+            }
+        }
+    });
+}
+
+fn refresh_captcha_action(service: Option<&Service>, lang: Language, mut s: UiSignals) {
+    if (s.busy)() {
+        return;
+    }
+    let Some(service) = service.cloned() else {
+        return;
+    };
+    let username = (s.username)();
+    let password = (s.password)();
+    if password.is_empty() {
+        s.login_step.set(LoginStep::Credentials);
+        return;
+    }
+    s.busy.set(true);
+    s.error.set(None);
+    spawn(async move {
+        match service.request_auth_token(&username, &password).await {
+            Ok(auth) => {
+                if let Some(cap) = auth.captcha {
+                    s.captcha.set(Some(cap));
+                } else {
+                    s.login_step.set(LoginStep::Credentials);
+                }
+                if auth.token.is_some() {
+                    s.secure_token.set(auth.token);
+                }
+                s.captcha_x.set(0);
+                s.captcha_trail.set(Vec::new());
+                s.notice.set(Some(
+                    lang.pick("کپچای تازه آماده شد.", "Fresh captcha loaded.")
+                        .to_owned(),
+                ));
+            }
+            Err(err) => s.error.set(Some(describe_error(&err, lang))),
+        }
+        s.busy.set(false);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Root component
+// ---------------------------------------------------------------------------
+
 #[component]
 fn App() -> Element {
     let demo = demo_scene();
     let is_demo = demo.is_some();
     let demo_name = demo.as_deref();
-    let service = use_hook(|| Service::new().ok());
-    let mut screen = use_signal(|| match demo_name {
+
+    let service = use_hook(|| if is_demo { None } else { Service::new().ok() });
+    let screen = use_signal(|| match demo_name {
         Some("login" | "captcha") => Screen::Login,
         Some(_) => Screen::Main,
         None => Screen::Loading,
     });
-    let mut language = use_signal(|| {
+    let language = use_signal(|| {
         service.as_ref().map_or(Language::Fa, |s| {
             Language::from_code(&s.settings().language)
         })
     });
-    let mut error = use_signal(|| Option::<String>::None);
-    let notice =
-        use_signal(|| is_demo.then(|| "حالت نمایشی (demo) — همه داده‌ها ساختگی‌اند".to_owned()));
-    let busy = use_signal(|| false);
-    let log_lines = use_signal(|| {
-        if demo_name == Some("settings") {
-            vec![
-                "demo: connected to Netherlands — Amsterdam".to_owned(),
-                "demo: watchdog probe ok, exit IP 203.0.113.7".to_owned(),
-            ]
-        } else {
-            Vec::new()
-        }
-    });
-    let show_log = use_signal(|| demo_name == Some("settings"));
-
-    // Login state.
-    let username = use_signal(|| {
-        if is_demo {
-            "demo-user".to_owned()
-        } else {
-            String::new()
-        }
-    });
-    let password = use_signal(|| {
-        if is_demo {
-            "demo-password".to_owned()
-        } else {
-            String::new()
-        }
-    });
-    let two_factor = use_signal(String::new);
-    let secure_token = use_signal(|| Option::<String>::None);
-    let captcha = use_signal(|| {
-        if demo_name == Some("captcha") {
-            demo_captcha()
-        } else {
-            None
-        }
-    });
-    let captcha_x = use_signal(|| 0_i64);
-    let captcha_dragging = use_signal(|| false);
-    let captcha_trail = use_signal(Vec::<(i64, i64)>::new);
-
-    // Main state.
-    let mut session = use_signal(|| if is_demo { demo_session() } else { None });
-    let mut servers = use_signal(|| if is_demo { demo_servers() } else { Vec::new() });
-    let pings = use_signal(|| demo_pings(demo_name));
-    let pinging = use_signal(|| false);
-    let search = use_signal(String::new);
-    let mut selected_id = use_signal(|| is_demo.then_some(1));
-    let mut status = use_signal(|| demo_status(demo_name));
-    let speed = use_signal(|| {
-        if demo_name == Some("main-connected") {
-            (18.6 * 1024.0 * 1024.0, 4.2 * 1024.0 * 1024.0)
-        } else {
-            (0.0_f64, 0.0_f64)
-        }
-    });
-    let pending = use_signal(|| Option::<Pending>::None);
-    let flash = use_signal(|| {
-        if demo_name == Some("main-connected") {
-            Some(Flash::On)
-        } else {
-            None
-        }
-    });
     let favorites = use_signal(|| {
-        if is_demo {
-            vec![1]
-        } else {
-            service
-                .as_ref()
-                .map_or_else(Vec::new, |s| s.settings().favorites)
-        }
+        service
+            .as_ref()
+            .map_or_else(Vec::new, |s| s.settings().favorites)
     });
     let allow_lan =
-        use_signal(|| is_demo || service.as_ref().is_some_and(|s| s.settings().allow_lan));
-    let kill_switch =
-        use_signal(|| is_demo || service.as_ref().is_some_and(|s| s.settings().kill_switch));
+        use_signal(|| is_demo || service.as_ref().is_none_or(|s| s.settings().allow_lan));
+    let kill_switch = use_signal(|| service.as_ref().is_none_or(|s| s.settings().kill_switch));
 
-    let lang = language();
+    let mut s = UiSignals {
+        screen,
+        language,
+        error: use_signal(|| Option::<String>::None),
+        notice: use_signal(|| is_demo.then(|| "حالت نمایشی — داده‌های ساختگی".to_owned())),
+        busy: use_signal(|| false),
+        session: use_signal(|| if is_demo { demo_session() } else { None }),
+        servers: use_signal(|| if is_demo { demo_servers() } else { Vec::new() }),
+        loading_servers: use_signal(|| false),
+        selected_id: use_signal(|| is_demo.then_some(1)),
+        username: use_signal(|| {
+            if is_demo {
+                "demo-user".into()
+            } else {
+                String::new()
+            }
+        }),
+        password: use_signal(|| {
+            if is_demo {
+                "demo-pass".into()
+            } else {
+                String::new()
+            }
+        }),
+        two_factor: use_signal(String::new),
+        show_password: use_signal(|| false),
+        needs_2fa: use_signal(|| false),
+        secure_token: use_signal(|| {
+            if demo_name == Some("captcha") {
+                Some("demo-token".to_owned())
+            } else {
+                None
+            }
+        }),
+        captcha: use_signal(|| {
+            if demo_name == Some("captcha") {
+                demo_captcha()
+            } else {
+                None
+            }
+        }),
+        captcha_x: use_signal(|| 0_i64),
+        captcha_trail: use_signal(Vec::<(i64, i64)>::new),
+        captcha_dragging: use_signal(|| false),
+        captcha_grab: use_signal(|| 0.0_f64),
+        captcha_origin: use_signal(|| (0.0_f64, 0.0_f64)),
+        captcha_moved: use_signal(|| false),
+        login_step: use_signal(|| {
+            if demo_name == Some("captcha") {
+                LoginStep::Captcha
+            } else {
+                LoginStep::Credentials
+            }
+        }),
+        pings: use_signal(|| demo_pings(demo_name)),
+        pinging: use_signal(|| false),
+        search: use_signal(String::new),
+        status: use_signal(|| demo_status(demo_name)),
+        speed: use_signal(|| {
+            if demo_name == Some("main-connected") {
+                (3.6 * 1024.0 * 1024.0, 512.0 * 1024.0)
+            } else {
+                (0.0_f64, 0.0_f64)
+            }
+        }),
+        pending: use_signal(|| Option::<Pending>::None),
+        flash: use_signal(|| {
+            if demo_name == Some("main-connected") {
+                Some(Flash::On)
+            } else {
+                None
+            }
+        }),
+        favorites,
+        allow_lan,
+        kill_switch,
+        log_lines: use_signal(|| {
+            if demo_name == Some("settings") {
+                vec!["demo: connected to Amsterdam".to_owned()]
+            } else {
+                Vec::new()
+            }
+        }),
+        show_log: use_signal(|| demo_name == Some("settings")),
+        show_settings: use_signal(|| demo_name == Some("settings")),
+        quitting: use_signal(|| false),
+        tray_disconnect: use_signal(|| 0_u32),
+        tray_quit: use_signal(|| false),
+    };
+
+    let lang = (s.language)();
     let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
 
-    // Tray icon with Show / Quit.
+    // Window + tray icon. Tray always offers Show, Disconnect and Full Exit.
     let window = use_window();
-    // Keep the tray guard alive for the whole app lifetime: dropping
-    // it removes the icon/menu, which made right-click Exit vanish.
     let _tray_guard = use_hook(|| {
         let menu = Menu::new();
-        let show = MenuItem::with_id("show", "نمایش Badban", true, None);
-        let quit = MenuItem::with_id("quit", "خروج", true, None);
-        let _ = menu.append_items(&[&show, &PredefinedMenuItem::separator(), &quit]);
+        let show = MenuItem::with_id("show", "نمایش بادبان", true, None);
+        let disc = MenuItem::with_id("disconnect", "قطع اتصال", true, None);
+        let quit = MenuItem::with_id("quit", "خروج کامل از بادبان", true, None);
+        let _ = menu.append_items(&[&show, &disc, &PredefinedMenuItem::separator(), &quit]);
         init_tray_icon(menu, tray_icon())
     });
     {
         let window = window.clone();
+        let mut tray_disconnect = s.tray_disconnect;
+        let mut tray_quit = s.tray_quit;
         use_tray_menu_event_handler(move |event| match event.id.0.as_str() {
             "show" => {
                 window.window.set_visible(true);
                 window.window.set_focus();
             }
-            "quit" => std::process::exit(0),
+            "disconnect" => {
+                let next = tray_disconnect() + 1;
+                tray_disconnect.set(next);
+            }
+            "quit" => tray_quit.set(true),
             _ => {}
         });
     }
@@ -478,8 +1105,30 @@ fn App() -> Element {
             }
         });
     }
+    {
+        let service = service.clone();
+        use_effect(move || {
+            let tick = (s.tray_disconnect)();
+            if tick > 0 && !is_demo {
+                let service = service.clone();
+                spawn(async move {
+                    if let Some(service) = service {
+                        let _ = service.disconnect().await;
+                    }
+                });
+            }
+        });
+    }
+    {
+        let service = service.clone();
+        use_effect(move || {
+            if (s.tray_quit)() {
+                quit_app(service.clone(), s);
+            }
+        });
+    }
 
-    // Initial load: stored session -> server list, else login.
+    // Initial session load: stored session -> Main immediately, then servers.
     {
         let service = service.clone();
         use_future(move || {
@@ -488,34 +1137,24 @@ fn App() -> Element {
                 if is_demo {
                     return;
                 }
-                let Some(service) = service.clone() else {
-                    error.set(Some("Badban could not open its data directory.".into()));
-                    screen.set(Screen::Login);
+                let Some(service) = service else {
+                    s.error
+                        .set(Some("Could not open Badban data directory.".to_owned()));
+                    s.screen.set(Screen::Login);
                     return;
                 };
-                if service.stored_session().is_none() {
-                    screen.set(Screen::Login);
-                    return;
-                }
-                match service.load_servers().await {
-                    Ok((info, list)) => {
-                        session.set(Some(info));
-                        if let Some(last) = service.settings().last_server_id {
-                            selected_id.set(Some(last));
-                        }
-                        servers.set(list);
-                        screen.set(Screen::Main);
-                    }
-                    Err(err) => {
-                        error.set(Some(err.to_string()));
-                        screen.set(Screen::Login);
-                    }
+                if service.stored_session().is_some() {
+                    s.screen.set(Screen::Main);
+                    load_servers_into(&service, lang, s).await;
+                } else {
+                    s.screen.set(Screen::Login);
                 }
             }
         });
     }
 
-    // Status polling while the helper exists.
+    // Status polling while helper exists: sequential (never overlapping),
+    // short pipe timeout inside service.status(), so zero pile-up.
     {
         let service = service.clone();
         use_future(move || {
@@ -525,10 +1164,11 @@ fn App() -> Element {
                     return;
                 }
                 loop {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    tokio::time::sleep(Duration::from_millis(900)).await;
                     if let Some(service) = &service {
-                        if let Some(current) = service.status().await {
-                            status.set(Some(current));
+                        let latest = service.status().await;
+                        if latest.is_some() {
+                            s.status.set(latest);
                         }
                     }
                 }
@@ -536,10 +1176,8 @@ fn App() -> Element {
         });
     }
 
-    // Live speed from the TUN adapter's own counters, once a second
-    // while connected. No Clash API listener, no extra local port.
+    // Live speed from TUN adapter counters once a second while connected.
     {
-        let mut speed = speed;
         use_future(move || async move {
             if is_demo {
                 return;
@@ -548,12 +1186,12 @@ fn App() -> Element {
             let mut last = Instant::now();
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                let connected = status()
+                let connected = (s.status)()
                     .as_ref()
                     .is_some_and(|current| current.state.is_connected());
                 if !connected {
                     tracker.reset();
-                    speed.set((0.0, 0.0));
+                    s.speed.set((0.0, 0.0));
                     last = Instant::now();
                     continue;
                 }
@@ -561,33 +1199,23 @@ fn App() -> Element {
                 let elapsed = now.duration_since(last).as_secs_f64();
                 last = now;
                 if let Some(counters) = crate::platform::tun_counters() {
-                    speed.set(tracker.sample(counters, elapsed));
+                    s.speed.set(tracker.sample(counters, elapsed));
                 } else {
                     tracker.reset();
-                    speed.set((0.0, 0.0));
+                    s.speed.set((0.0, 0.0));
                 }
             }
         });
     }
 
-    let push_log = move |line: String| {
-        let mut log_lines = log_lines;
-        log_lines.with_mut(|lines| {
-            lines.push(line);
-            if lines.len() > 200 {
-                lines.drain(..lines.len() - 200);
-            }
-        });
-    };
-
     let toggle_language = {
         let service = service.clone();
         move |_| {
-            let next = match language() {
+            let next = match (s.language)() {
                 Language::Fa => Language::En,
                 Language::En => Language::Fa,
             };
-            language.set(next);
+            s.language.set(next);
             if let Some(service) = &service {
                 let _ = service.update_settings(|settings| {
                     settings.language = next.code().into();
@@ -596,657 +1224,615 @@ fn App() -> Element {
         }
     };
 
+    let exit_click = {
+        let service = service.clone();
+        move |_| quit_app(service.clone(), s)
+    };
+
+    let root_class = if is_demo { "app demo-mode" } else { "app" };
+
     rsx! {
         style { "{FONT_CSS}" }
         style { "{STYLE_CSS}" }
         div {
-            class: "app",
+            class: "{root_class}",
             dir: lang.dir(),
             lang: lang.code(),
-            header {
-                img { class: "logo", src: "data:image/png;base64,{LOGO_B64}", alt: "Badban" }
-                div {
-                    div { class: "title", "Badban — بادبان" }
-                    div { class: "subtitle",
-                        {t("کلاینت غیررسمی Windscribe — پروکسی HTTPS",
-                           "Unofficial Windscribe client — HTTPS proxy")}
+            header { class: "topbar",
+                div { class: "logo-box",
+                    img { class: "logo", src: "data:image/png;base64,{LOGO_B64}", alt: "Badban" }
+                }
+                div { class: "brand",
+                    div { class: "brand-title", {t("بادبان", "Badban")} }
+                    div { class: "brand-sub",
+                        {t("اتصال امن از مسیر پروکسی HTTPS", "Secure HTTPS proxy tunnel")}
                     }
                 }
                 div { class: "spacer" }
                 button { class: "chip-btn", onclick: toggle_language,
                     {t("English", "فارسی")}
                 }
+                button {
+                    class: "exit-btn",
+                    disabled: (s.quitting)(),
+                    title: t("قطع اتصال و خروج کامل", "Disconnect and quit completely"),
+                    onclick: exit_click,
+                    span { class: "icon-inline", dangerous_inner_html: EXIT_SVG }
+                    if (s.quitting)() {
+                        {t("در حال خروج…", "Exiting…")}
+                    } else {
+                        {t("خروج", "Exit")}
+                    }
+                }
             }
-            if let Some(message) = error() {
-                div { class: "error", "{message}" }
+            if let Some(message) = (s.error)() {
+                div { class: "alert error",
+                    span { class: "alert-msg", "{message}" }
+                    button {
+                        class: "alert-close",
+                        aria_label: t("بستن", "Dismiss"),
+                        onclick: move |_| s.error.set(None),
+                        "×"
+                    }
+                }
             }
-            if let Some(message) = notice() {
-                div { class: "notice", "{message}" }
+            if let Some(message) = (s.notice)() {
+                div { class: "alert notice",
+                    span { class: "alert-msg", "{message}" }
+                    button {
+                        class: "alert-close",
+                        aria_label: t("بستن", "Dismiss"),
+                        onclick: move |_| s.notice.set(None),
+                        "×"
+                    }
+                }
             }
-            match screen() {
+            match (s.screen)() {
                 Screen::Loading => rsx! {
                     div { class: "login-wrap",
-                        div { class: "empty",
-                            div { class: "spinner", style: "margin: 0 auto 14px;" }
-                            {t("در حال بارگذاری…", "Loading…")}
+                        div { class: "empty", style: "margin: auto;",
+                            div { class: "spinner" }
+                            {t("در حال آماده‌سازی…", "Starting up…")}
                         }
                     }
                 },
-                Screen::Login => login_view(
-                    service, lang, busy, error, notice, screen, session, servers,
-                    selected_id, username, password, two_factor, secure_token, captcha,
-                    captcha_x, captcha_dragging, captcha_trail, push_log,
-                ),
-                Screen::Main => main_view(
-                    service, lang, busy, error, notice, screen, session, servers,
-                    pings, pinging, search, selected_id, status, speed, pending, flash, favorites, allow_lan,
-                    kill_switch, log_lines, show_log, push_log,
-                ),
+                Screen::Login => login_view(s, lang, service),
+                Screen::Main => main_view(s, lang, service.as_ref()),
             }
-            footer {
-                span { "WindBro {crate::VERSION}" }
-                span { "·" }
-                span { "sing-box {crate::ipc::SING_BOX_VERSION}" }
-                div { class: "spacer" }
-                span {
-                    {t("بدون امضای کد — SmartScreen ممکن است هشدار بدهد",
-                       "Unsigned build — SmartScreen may warn")}
-                }
+            footer { class: "footer",
+                span { "Badban {crate::VERSION}" }
+                span { {t("خروج یا بستن پنجره، اتصال را کاملاً آزاد می‌کند", "Closing the app fully disconnects the tunnel")} }
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
-fn login_view(
-    service: Option<Service>,
-    lang: Language,
-    mut busy: Signal<bool>,
-    mut error: Signal<Option<String>>,
-    mut notice: Signal<Option<String>>,
-    mut screen: Signal<Screen>,
-    mut session: Signal<Option<SessionInfo>>,
-    mut servers: Signal<Vec<DataCenter>>,
-    mut selected_id: Signal<Option<i64>>,
-    mut username: Signal<String>,
-    mut password: Signal<String>,
-    mut two_factor: Signal<String>,
-    mut secure_token: Signal<Option<String>>,
-    mut captcha: Signal<Option<Captcha>>,
-    mut captcha_x: Signal<i64>,
-    mut captcha_dragging: Signal<bool>,
-    mut captcha_trail: Signal<Vec<(i64, i64)>>,
-    push_log: impl Fn(String) + Copy + 'static,
-) -> Element {
-    let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
-    let captcha_state = captcha();
+// ---------------------------------------------------------------------------
+// Login + captcha views
+// ---------------------------------------------------------------------------
 
-    let submit = {
-        let service = service;
-        move |_| {
-            let Some(service) = service.clone() else {
-                error.set(Some("service unavailable".into()));
-                return;
-            };
-            if username().trim().is_empty() || password().is_empty() {
-                error.set(Some(
-                    t(
-                        "نام کاربری و رمز عبور را وارد کن.",
-                        "Enter username and password.",
-                    )
-                    .into(),
-                ));
-                return;
-            }
-            busy.set(true);
-            error.set(None);
-            notice.set(None);
-            spawn(async move {
-                // Step 1: auth token (+ captcha) when we do not have one yet.
-                if secure_token().is_none() && captcha().is_none() {
-                    match service.request_auth_token(&username(), &password()).await {
-                        Ok(auth) => {
-                            secure_token.set(auth.token);
-                            if let Some(cap) = auth.captcha {
-                                captcha.set(Some(cap));
-                                captcha_x.set(0);
-                                captcha_trail.set(Vec::new());
-                                busy.set(false);
-                                notice.set(Some(
-                                    t(
-                                        "قطعه را بکش تا روی جای خالی قرار بگیرد، بعد دوباره ورود را بزن.",
-                                        "Drag the piece into the gap, then press Sign in again.",
-                                    )
-                                    .into(),
-                                ));
-                                return;
-                            }
-                        }
-                        Err(err) => {
-                            busy.set(false);
-                            error.set(Some(err.to_string()));
-                            return;
-                        }
-                    }
+fn captcha_drag_shield(lang: Language, service: Option<Service>, mut s: UiSignals) -> Element {
+    let Some(cap) = (s.captcha)() else {
+        return rsx! {};
+    };
+    let (bg_w, bg_h) = image_dimensions_b64(&cap.background_b64).unwrap_or((442, 260));
+    let (pw, ph) = image_dimensions_b64(&cap.slider_b64).unwrap_or((120, 140));
+    let geo = CaptchaGeometry::new(bg_w, bg_h, pw, ph, cap.top);
+    let stage_scale = CAPTCHA_STAGE_WIDTH / CAPTCHA_SPACE;
+
+    rsx! {
+        div {
+            class: "drag-shield",
+            onmousemove: move |evt| {
+                if !(s.captcha_dragging)() {
+                    return;
                 }
-                // Step 2: create the session.
-                let trail = captcha_trail();
-                let trail_x: Vec<i64> = trail.iter().map(|p| p.0).collect();
-                let trail_y: Vec<i64> = trail.iter().map(|p| p.1).collect();
-                let solution = captcha().map(|cap| {
-                    let (bg_w, bg_h) =
-                        image_dimensions_b64(&cap.background_b64).unwrap_or((221, 130));
-                    let (piece_w, piece_h) =
-                        image_dimensions_b64(&cap.slider_b64).unwrap_or((60, 70));
-                    CaptchaGeometry::new(bg_w, bg_h, piece_w, piece_h, cap.top)
-                        .solution(captcha_x() as f64)
-                });
-                let code = two_factor();
-                let result = service
-                    .create_session(
-                        &username(),
-                        &password(),
-                        secure_token().as_deref(),
-                        solution,
-                        if trail_x.is_empty() {
-                            None
-                        } else {
-                            Some(&trail_x)
-                        },
-                        if trail_y.is_empty() {
-                            None
-                        } else {
-                            Some(&trail_y)
-                        },
-                        if code.trim().is_empty() {
-                            None
-                        } else {
-                            Some(code.trim())
-                        },
-                    )
-                    .await;
-                match result {
-                    Ok(info) => {
-                        push_log(format!("signed in as {}", info.username));
-                        password.set(String::new());
-                        two_factor.set(String::new());
-                        captcha.set(None);
-                        secure_token.set(None);
-                        match service.load_servers().await {
-                            Ok((info, list)) => {
-                                session.set(Some(info));
-                                if let Some(last) = service.settings().last_server_id {
-                                    selected_id.set(Some(last));
-                                }
-                                servers.set(list);
-                                screen.set(Screen::Main);
-                            }
-                            Err(err) => error.set(Some(err.to_string())),
-                        }
-                    }
-                    Err(err) => {
-                        // A failed attempt invalidates token/captcha.
-                        captcha.set(None);
-                        secure_token.set(None);
-                        error.set(Some(err.to_string()));
-                    }
+                let cx = evt.client_coordinates().x;
+                let cy = evt.client_coordinates().y;
+                let (stage_left, stage_top) = (s.captcha_origin)();
+                let piece_left_css = cx - stage_left - (s.captcha_grab)();
+                let x_scene = geo.clamp_x0(piece_left_css / stage_scale);
+                let next_x = x_scene.round() as i64;
+                if (next_x - (s.captcha_x)()).abs() >= 1 {
+                    s.captcha_moved.set(true);
                 }
-                busy.set(false);
-            });
+                s.captcha_x.set(next_x);
+                let y_scene = (cy - stage_top).round() as i64;
+                let point = (geo.trail_x(x_scene), y_scene.clamp(-50, 2000));
+                s.captcha_trail.with_mut(|trail| push_trail_pair(trail, point));
+            },
+            onmouseup: move |_| {
+                if !(s.captcha_dragging)() {
+                    return;
+                }
+                s.captcha_dragging.set(false);
+                if (s.captcha_moved)() {
+                    submit_captcha(service.as_ref(), lang, s);
+                }
+            },
         }
+    }
+}
+
+fn login_view(mut s: UiSignals, lang: Language, service: Option<Service>) -> Element {
+    let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
+    let step = (s.login_step)();
+
+    let back_to_credentials = move |_| {
+        s.captcha.set(None);
+        s.secure_token.set(None);
+        s.captcha_trail.set(Vec::new());
+        s.captcha_dragging.set(false);
+        s.captcha_x.set(0);
+        s.login_step.set(LoginStep::Credentials);
+        s.notice.set(None);
+        s.error.set(None);
     };
 
-    let captcha_element = captcha_state.map(|cap| {
-        let bg = image_data_uri(&cap.background_b64);
-        let piece = image_data_uri(&cap.slider_b64);
-        // Exact geometry: scene 221 units wide, piece sized/placed by
-        // the real bitmap scale (see validation::captcha::Geometry).
-        let (bg_w, bg_h) = image_dimensions_b64(&cap.background_b64).unwrap_or((221, 130));
-        let (piece_w, piece_h) = image_dimensions_b64(&cap.slider_b64).unwrap_or((60, 70));
-        let geo = CaptchaGeometry::new(bg_w, bg_h, piece_w, piece_h, cap.top);
-        let stage_scale = CAPTCHA_STAGE_WIDTH / CAPTCHA_SPACE;
-        let piece_left = geo.clamp_x0(captcha_x() as f64) * stage_scale;
-        let piece_top = geo.piece_top_units * stage_scale;
-        let piece_width = geo.piece_width_units * stage_scale;
-        let piece_height = geo.piece_height_units * stage_scale;
-        let scene_height = geo.scene_height;
-        rsx! {
-            div { class: "captcha-box",
-                div {
-                    class: "captcha-stage",
-                    style: "background-image: url({bg}); width: {CAPTCHA_STAGE_WIDTH}px; aspect-ratio: 221 / {scene_height}; margin: 0 auto;",
-                    onmousedown: move |evt| {
-                        captcha_dragging.set(true);
-                        let x = geo.clamp_x0(evt.element_coordinates().x / stage_scale);
-                        captcha_x.set(x.round() as i64);
-                        let y = (evt.element_coordinates().y / stage_scale).round() as i64;
-                        captcha_trail.set(vec![(geo.trail_x(x), y.clamp(-50, 2000))]);
-                    },
-                    onmousemove: move |evt| {
-                        if captcha_dragging() {
-                            let coords = evt.element_coordinates();
-                            let x = geo.clamp_x0(coords.x / stage_scale);
-                            let y = (coords.y / stage_scale).round() as i64;
-                            captcha_x.set(x.round() as i64);
-                            captcha_trail.with_mut(|trail| {
-                                if trail.len() < 50 {
-                                    trail.push((geo.trail_x(x), y.clamp(-50, 2000)));
-                                }
-                            });
-                        }
-                    },
-                    onmouseup: move |_| captcha_dragging.set(false),
-                    onmouseleave: move |_| captcha_dragging.set(false),
-                    img {
-                        class: "captcha-piece",
-                        src: "{piece}",
-                        style: "left: {piece_left}px; top: {piece_top}px; width: {piece_width}px; height: {piece_height}px;",
-                        draggable: false,
-                    }
-                }
-                div { class: "captcha-hint",
-                    {t("قطعه‌ی پازل را بکش و روی جای درست رها کن",
-                       "Drag the puzzle piece into place")}
-                }
-            }
-        }
-    });
+    if step == LoginStep::Captcha {
+        if let Some(cap) = (s.captcha)() {
+            let bg = image_data_uri(&cap.background_b64);
+            let piece = image_data_uri(&cap.slider_b64);
+            let (bg_w, bg_h) = image_dimensions_b64(&cap.background_b64).unwrap_or((442, 260));
+            let (pw, ph) = image_dimensions_b64(&cap.slider_b64).unwrap_or((120, 140));
+            let geo = CaptchaGeometry::new(bg_w, bg_h, pw, ph, cap.top);
+            let stage_scale = CAPTCHA_STAGE_WIDTH / CAPTCHA_SPACE;
+            let x_scene = geo.clamp_x0((s.captcha_x)() as f64);
+            let piece_left = x_scene * stage_scale;
+            let piece_top = geo.piece_top_units * stage_scale;
+            let piece_w = geo.piece_width_units * stage_scale;
+            let piece_h = geo.piece_height_units * stage_scale;
+            let stage_h = geo.scene_height * stage_scale;
+            let max_x = geo.max_x0.floor() as i64;
+            let max_x = max_x.max(1);
+            let progress_pct = ((s.captcha_x)() as f64) / (max_x as f64) * 100.0;
 
-    if let Some(element) = captcha_element {
-        // Captcha is its own step after pressing Sign in — never
-        // squeezed into the login form (which pushed the button
-        // off-screen with no scroll).
-        return rsx! {
-            div { class: "login-wrap",
-                div { class: "card login-card",
-                    h2 { {t("حل کپچا", "Solve the captcha")} }
-                    p {
-                        {t("قطعه را روی جای درست بکش و بعد دکمه‌ی تأیید و ورود را بزن.",
-                           "Drag the piece into place, then press Confirm and sign in.")}
-                    }
-                    {element}
-                    button {
-                        class: "btn",
-                        disabled: busy(),
-                        onclick: submit,
-                        if busy() {
-                            {t("در حال ورود…", "Signing in…")}
-                        } else {
-                            {t("تأیید و ورود", "Confirm and sign in")}
+            let service_for_range = service.clone();
+            let service_for_confirm = service.clone();
+            let service_for_refresh = service.clone();
+
+            return rsx! {
+                div { class: "login-wrap",
+                    div { class: "card login-card",
+                        span { class: "step-badge", {t("مرحله ۲ از ۲ · تأیید امنیتی", "Step 2 of 2 · Security check")} }
+                        h2 { {t("پازل را به جای خالی بکش", "Slide the piece into place")} }
+                        p { class: "card-desc",
+                            {t("قطعه یا دکمهٔ اسلایدر را بکش تا روی جای خالی قرار بگیرد. با رها کردن خودکار بررسی می‌شود.",
+                               "Drag the piece or slider knob to the gap. Releasing checks it automatically.")}
+                        }
+                        div { class: "captcha-box",
+                            div { class: "captcha-board",
+                                div {
+                                    class: "captcha-stage",
+                                    style: "width: {CAPTCHA_STAGE_WIDTH}px; height: {stage_h:.1}px;",
+                                    onmousedown: move |evt| {
+                                        if (s.busy)() {
+                                            return;
+                                        }
+                                        let cx = evt.client_coordinates().x;
+                                        let cy = evt.client_coordinates().y;
+                                        let ex = evt.element_coordinates().x;
+                                        let ey = evt.element_coordinates().y;
+                                        let stage_left = cx - ex;
+                                        let stage_top = cy - ey;
+                                        let current_piece_css = geo.clamp_x0((s.captcha_x)() as f64) * stage_scale;
+                                        let piece_screen_left = stage_left + current_piece_css;
+                                        s.captcha_grab.set(cx - piece_screen_left);
+                                        s.captcha_origin.set((stage_left, stage_top));
+                                        s.captcha_moved.set(false);
+                                        s.captcha_trail.set(Vec::new());
+                                        let x_now = geo.clamp_x0((cx - piece_screen_left) / stage_scale);
+                                        let y_now = ((cy - stage_top).round() as i64).clamp(-50, 2000);
+                                        s.captcha_trail.with_mut(|trail| push_trail_pair(trail, (geo.trail_x(x_now), y_now)));
+                                        s.captcha_dragging.set(true);
+                                    },
+                                    img { class: "captcha-bg", src: "{bg}", alt: "captcha background", draggable: false }
+                                    img {
+                                        class: "captcha-piece",
+                                        src: "{piece}",
+                                        style: "left: {piece_left:.2}px; top: {piece_top:.2}px; width: {piece_w:.2}px; height: {piece_h:.2}px;",
+                                        draggable: false,
+                                        alt: "captcha piece",
+                                    }
+                                }
+                                div { class: "slider-shell",
+                                    div { class: "range-wrap",
+                                        input {
+                                            class: "captcha-range",
+                                            r#type: "range",
+                                            dir: "ltr",
+                                            min: "0",
+                                            max: "{max_x}",
+                                            step: "1",
+                                            value: "{(s.captcha_x)()}",
+                                            style: "--progress: {progress_pct:.1}%;",
+                                            disabled: (s.busy)(),
+                                            aria_label: t("اسلایدر کپچا", "Captcha slider"),
+                                            oninput: move |evt| {
+                                                if let Ok(val) = evt.value().parse::<i64>() {
+                                                    let x_val = val.clamp(0, max_x);
+                                                    s.captcha_x.set(x_val);
+                                                    s.captcha_moved.set(true);
+                                                    let base_y = (geo.scene_height + 22.0).round() as i64;
+                                                    let y_var = (x_val % 5) - 2;
+                                                    let pair = (geo.trail_x(x_val as f64), (base_y + y_var).clamp(-50, 2000));
+                                                    s.captcha_trail.with_mut(|trail| push_trail_pair(trail, pair));
+                                                }
+                                            },
+                                            onchange: move |_| {
+                                                if !(s.busy)() && (s.captcha_moved)() {
+                                                    submit_captcha(service_for_range.as_ref(), lang, s);
+                                                }
+                                            },
+                                        }
+                                    }
+                                    div { class: "slider-labels",
+                                        span { {t("شروع", "Start")} }
+                                        span { {t("جای خالی", "Target gap")} }
+                                    }
+                                }
+                            }
+                            div { class: "captcha-hint",
+                                {t("با موس یا لمس اسلایدر پایین را بکش؛ یا خود تصویر بالا را جابه‌جا کن.",
+                                   "Drag the slider below or move the image directly.")}
+                            }
+                        }
+                        button {
+                            class: "btn-primary",
+                            disabled: (s.busy)(),
+                            onclick: move |_| submit_captcha(service_for_confirm.as_ref(), lang, s),
+                            if (s.busy)() {
+                                span { class: "mini-spinner" }
+                                {t("در حال بررسی و ورود…", "Checking and signing in…")}
+                            } else {
+                                {t("تأیید و ادامه", "Confirm and continue")}
+                            }
+                        }
+                        div { class: "btn-row",
+                            button {
+                                class: "btn-ghost",
+                                disabled: (s.busy)(),
+                                onclick: move |_| refresh_captcha_action(service_for_refresh.as_ref(), lang, s),
+                                {t("کپچای جدید", "New puzzle")}
+                            }
+                            button {
+                                class: "btn-ghost",
+                                disabled: (s.busy)(),
+                                onclick: back_to_credentials,
+                                {t("بازگشت به ورود", "Back to sign in")}
+                            }
                         }
                     }
-                    button {
-                        class: "btn secondary",
-                        disabled: busy(),
-                        onclick: move |_| {
-                            captcha.set(None);
-                            secure_token.set(None);
-                            captcha_trail.set(Vec::new());
-                        },
-                        {t("بازگشت", "Back")}
-                    }
                 }
-            }
-        };
+                {captcha_drag_shield(lang, service, s)}
+            };
+        }
     }
+
+    let submit_creds = {
+        let service = service.clone();
+        move |_| start_credentials_login(service.as_ref(), lang, s)
+    };
+    let service_key_user = service.clone();
+    let service_key_pass = service.clone();
+    let service_key_tfa = service;
+    let toggle_pass = move |_| s.show_password.set(!(s.show_password)());
+    let toggle_2fa = move |_| {
+        let next = !(s.needs_2fa)();
+        s.needs_2fa.set(next);
+        if !next {
+            s.two_factor.set(String::new());
+        }
+    };
+    let pass_type = if (s.show_password)() {
+        "text"
+    } else {
+        "password"
+    };
+    let pass_label = if (s.show_password)() {
+        t("پنهان", "Hide")
+    } else {
+        t("نمایش", "Show")
+    };
 
     rsx! {
         div { class: "login-wrap",
             div { class: "card login-card",
-                h2 { {t("ورود به Windscribe", "Sign in to Windscribe")} }
-                p {
-                    {t("رمز عبور و کد دو مرحله‌ای هیچ‌وقت ذخیره یا لاگ نمی‌شوند؛ فقط هش نشست با DPAPI ویندوز نگهداری می‌شود.",
-                       "Your password and 2FA code are never stored or logged; only the session hash is kept, DPAPI-encrypted.")}
+                span { class: "step-badge", {t("ورود به حساب Windscribe", "Windscribe account")} }
+                h2 { {t("سلام! وارد حسابت شو", "Sign in to Badban")} }
+                p { class: "card-desc",
+                    {t("برای اتصال کاملاً امن وارد حساب Windscribe خودت شو.",
+                       "Sign in to your Windscribe account to connect.")}
                 }
                 div { class: "field",
                     label { {t("نام کاربری", "Username")} }
-                    input {
-                        value: "{username}",
-                        autocomplete: "username",
-                        oninput: move |evt| username.set(evt.value()),
+                    div { class: "input-wrap",
+                        input {
+                            r#type: "text",
+                            value: "{(s.username)()}",
+                            autocomplete: "username",
+                            spellcheck: "false",
+                            disabled: (s.busy)(),
+                            placeholder: "Windscribe username",
+                            oninput: move |evt| s.username.set(evt.value()),
+                            onkeydown: move |evt| {
+                                if evt.key() == Key::Enter {
+                                    start_credentials_login(service_key_user.as_ref(), lang, s);
+                                }
+                            },
+                        }
                     }
                 }
                 div { class: "field",
                     label { {t("رمز عبور", "Password")} }
-                    input {
-                        r#type: "password",
-                        value: "{password}",
-                        autocomplete: "current-password",
-                        oninput: move |evt| password.set(evt.value()),
+                    div { class: "input-wrap has-toggle",
+                        input {
+                            r#type: "{pass_type}",
+                            value: "{(s.password)()}",
+                            autocomplete: "current-password",
+                            disabled: (s.busy)(),
+                            placeholder: "••••••••",
+                            oninput: move |evt| s.password.set(evt.value()),
+                            onkeydown: move |evt| {
+                                if evt.key() == Key::Enter {
+                                    start_credentials_login(service_key_pass.as_ref(), lang, s);
+                                }
+                            },
+                        }
+                        button {
+                            class: "pass-toggle",
+                            r#type: "button",
+                            onclick: toggle_pass,
+                            "{pass_label}"
+                        }
                     }
                 }
-                div { class: "field",
-                    label { {t("کد دو مرحله‌ای (اگر داری)", "2FA code (if enabled)")} }
-                    input {
-                        value: "{two_factor}",
-                        inputmode: "numeric",
-                        autocomplete: "one-time-code",
-                        oninput: move |evt| two_factor.set(evt.value()),
+                if (s.needs_2fa)() {
+                    div { class: "field",
+                        label { {t("کد تأیید دو مرحله‌ای (2FA)", "Two-factor code (2FA)")} }
+                        div { class: "input-wrap",
+                            input {
+                                r#type: "text",
+                                value: "{(s.two_factor)()}",
+                                inputmode: "numeric",
+                                autocomplete: "one-time-code",
+                                disabled: (s.busy)(),
+                                placeholder: "123456",
+                                oninput: move |evt| s.two_factor.set(evt.value()),
+                                onkeydown: move |evt| {
+                                    if evt.key() == Key::Enter {
+                                        start_credentials_login(service_key_tfa.as_ref(), lang, s);
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
+                div { class: "form-links",
+                    button { class: "link-btn accent", r#type: "button", onclick: toggle_2fa,
+                        if (s.needs_2fa)() {
+                            {t("حذف کد دو مرحله‌ای", "Remove 2FA field")}
+                        } else {
+                            {t("کد دو مرحله‌ای دارید؟", "Have a 2FA code?")}
+                        }
                     }
                 }
                 button {
-                    class: "btn",
-                    disabled: busy(),
-                    onclick: submit,
-                    if busy() {
+                    class: "btn-primary",
+                    disabled: (s.busy)(),
+                    onclick: submit_creds,
+                    if (s.busy)() {
+                        span { class: "mini-spinner" }
                         {t("در حال ورود…", "Signing in…")}
                     } else {
-                        {t("ورود", "Sign in")}
+                        {t("ادامه و ورود", "Continue")}
                     }
+                }
+                p { class: "privacy-note",
+                    {t("رمز عبور ذخیره نمی‌شود؛ فقط کلید نشست به‌صورت رمزشده در ویندوز نگهداری می‌شود.",
+                       "Password is never saved; only the session key is kept encrypted by Windows.")}
                 }
             }
         }
     }
 }
 
-#[allow(clippy::too_many_arguments, clippy::needless_pass_by_value)]
-fn main_view(
-    service: Option<Service>,
-    lang: Language,
-    mut busy: Signal<bool>,
-    mut error: Signal<Option<String>>,
-    mut notice: Signal<Option<String>>,
-    mut screen: Signal<Screen>,
-    mut session: Signal<Option<SessionInfo>>,
-    mut servers: Signal<Vec<DataCenter>>,
-    mut pings: Signal<HashMap<i64, Option<u32>>>,
-    mut pinging: Signal<bool>,
-    mut search: Signal<String>,
-    mut selected_id: Signal<Option<i64>>,
-    mut status: Signal<Option<HelperStatus>>,
-    speed: Signal<(f64, f64)>,
-    mut pending: Signal<Option<Pending>>,
-    mut flash: Signal<Option<Flash>>,
-    mut favorites: Signal<Vec<i64>>,
-    mut allow_lan: Signal<bool>,
-    mut kill_switch: Signal<bool>,
-    log_lines: Signal<Vec<String>>,
-    mut show_log: Signal<bool>,
-    push_log: impl Fn(String) + Copy + 'static,
-) -> Element {
+// ---------------------------------------------------------------------------
+// Main view
+// ---------------------------------------------------------------------------
+
+fn selected_hint(s: &UiSignals, lang: Language) -> String {
+    let servers = (s.servers)();
+    let chosen = (s.selected_id)()
+        .and_then(|id| servers.iter().find(|srv| srv.id == id))
+        .or_else(|| servers.first());
+    chosen.map_or_else(
+        || {
+            lang.pick("سرورها در حال بارگذاری…", "Loading servers…")
+                .to_owned()
+        },
+        |srv| format!("{} · {}", srv.country_name, srv.display_name()),
+    )
+}
+
+#[allow(clippy::option_option)]
+fn ping_label_for(t_ping: Option<Option<u32>>, no_reply: &str) -> String {
+    match t_ping {
+        Some(Some(ms)) => format!("{ms} ms"),
+        Some(None) => no_reply.to_owned(),
+        None => "-".to_owned(),
+    }
+}
+
+fn run_diagnostics(service: Option<&Service>, lang: Language, mut s: UiSignals) {
+    let Some(service) = service else {
+        return;
+    };
+    match service.export_diagnostics(&(s.log_lines)()) {
+        Ok(path) => s.notice.set(Some(format!(
+            "{} {path}",
+            lang.pick("گزارش تشخیص ذخیره شد:", "Diagnostics saved:")
+        ))),
+        Err(err) => s.error.set(Some(describe_error(&err, lang))),
+    }
+}
+
+fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Element {
+    let service = service.cloned();
     let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
-    let current_status = status();
+    let current_status = (s.status)();
     let state = current_status
         .as_ref()
-        .map_or(ConnectionState::Disconnected, |s| s.state.clone());
-    let connected = state.is_connected() && pending() != Some(Pending::Disconnecting);
-    let helper_busy = state.is_busy();
-    let state_busy = state.is_busy() || busy() || pending().is_some();
+        .map_or(ConnectionState::Disconnected, |st| st.state.clone());
+    let connected = state.is_connected() && (s.pending)() != Some(Pending::Disconnecting);
+    let visual = power_visual((s.pending)(), &state, connected);
+
+    let (power_btn_class, power_ring_class, hero_class) = match visual {
+        PowerVisual::Off => {
+            let h = if matches!(state, ConnectionState::Failed { .. }) {
+                "card hero hero-fail"
+            } else {
+                "card hero"
+            };
+            ("power-btn", "power-ring", h)
+        }
+        PowerVisual::On => ("power-btn on", "power-ring on", "card hero hero-on"),
+        PowerVisual::Connecting => ("power-btn busy", "power-ring busy", "card hero hero-busy"),
+        PowerVisual::Stopping => ("power-btn stop", "power-ring busy", "card hero hero-busy"),
+    };
+    let hero_class = match (s.flash)() {
+        Some(Flash::On) => format!("{hero_class} flash-on"),
+        Some(Flash::Off) => format!("{hero_class} flash-off"),
+        None => hero_class.to_owned(),
+    };
+    let state_chip_class = match visual {
+        PowerVisual::Off => {
+            if matches!(state, ConnectionState::Failed { .. }) {
+                "state-chip fail"
+            } else {
+                "state-chip"
+            }
+        }
+        PowerVisual::On => "state-chip on",
+        PowerVisual::Connecting | PowerVisual::Stopping => "state-chip busy",
+    };
+
+    let status_label = current_status
+        .as_ref()
+        .and_then(|st| st.label.clone())
+        .unwrap_or_default();
+
+    let (status_title, status_sub, state_chip_text) = match visual {
+        PowerVisual::Stopping => (
+            t("در حال قطع اتصال…", "Disconnecting…").to_owned(),
+            t(
+                "تونل و فیلترهای شبکه در حال برداشته شدن هستند.",
+                "Removing tunnel and firewall rules.",
+            )
+            .to_owned(),
+            t("در حال قطع", "Stopping").to_owned(),
+        ),
+        PowerVisual::Connecting => {
+            let sub = match &state {
+                ConnectionState::Reconnecting => t(
+                    "اتصال افتاد؛ دارد به همان سرور وصل می‌شود. برای لغو دکمه را بزن.",
+                    "Connection dropped — reconnecting. Press button to cancel.",
+                ),
+                _ => t(
+                    "در حال برقراری تونل امن… برای لغو می‌توانی دکمه را بزنی.",
+                    "Establishing secure tunnel… Press button to cancel.",
+                ),
+            };
+            (
+                if matches!(state, ConnectionState::Reconnecting) {
+                    t("در حال اتصال دوباره…", "Reconnecting…").to_owned()
+                } else {
+                    t("در حال اتصال…", "Connecting…").to_owned()
+                },
+                sub.to_owned(),
+                t("در حال اتصال", "Connecting").to_owned(),
+            )
+        }
+        PowerVisual::On => (
+            t("متصل شدی", "Connected").to_owned(),
+            if status_label.is_empty() {
+                t(
+                    "ترافیک سیستم از مسیر امن عبور می‌کند.",
+                    "Traffic is flowing through the tunnel.",
+                )
+                .to_owned()
+            } else {
+                status_label
+            },
+            t("متصل", "Online").to_owned(),
+        ),
+        PowerVisual::Off => match &state {
+            ConnectionState::Failed { message } => (
+                t("اتصال برقرار نشد", "Connection failed").to_owned(),
+                friendly_raw(message, lang),
+                t("خطا", "Failed").to_owned(),
+            ),
+            _ => (
+                t("آماده اتصال", "Ready to connect").to_owned(),
+                selected_hint(&s, lang),
+                t("قطع", "Offline").to_owned(),
+            ),
+        },
+    };
+
     let public_ip = match &state {
         ConnectionState::Connected { public_ip } => public_ip.clone(),
         _ => None,
     };
-    let status_label = current_status
+    let kill_active = current_status
         .as_ref()
-        .and_then(|s| s.label.clone())
-        .unwrap_or_default();
+        .is_some_and(|st| st.kill_switch_active);
 
-    let (status_title, status_sub) = match pending() {
-        // Instant feedback, ahead of the helper's real state.
-        Some(Pending::Connecting) => (
-            t("در حال اتصال…", "Connecting…"),
-            t(
-                "در حال انتخاب سریع‌ترین هاست و برقراری اتصال…",
-                "Picking the fastest host and connecting…",
-            )
-            .to_owned(),
-        ),
-        Some(Pending::Disconnecting) => (
-            t("در حال قطع…", "Disconnecting…"),
-            t("در حال بستن تونل…", "Closing the tunnel…").to_owned(),
-        ),
-        None => match &state {
-            ConnectionState::Disconnected => (
-                t("قطع است", "Disconnected"),
-                t(
-                    "یک سرور انتخاب کن و دکمه‌ی اتصال را بزن.",
-                    "Pick a server and press connect.",
-                )
-                .to_owned(),
-            ),
-            ConnectionState::Connecting => (
-                t("در حال اتصال…", "Connecting…"),
-                t(
-                    "منتظر تأیید مدیر سیستم و تست واقعی مسیر پروکسی هستیم.",
-                    "Waiting for admin approval and a real proxy-path probe.",
-                )
-                .to_owned(),
-            ),
-            ConnectionState::Connected { .. } => (t("متصل است", "Connected"), status_label),
-            ConnectionState::Reconnecting => (
-                t("در حال اتصال دوباره…", "Reconnecting…"),
-                t(
-                    "اتصال افتاد؛ دارد به همان سرور دوباره وصل می‌شود. برای قطع کامل دکمه را بزن.",
-                    "Connection dropped; reconnecting to the same server. Press the button to disconnect.",
-                )
-                .to_owned(),
-            ),
-            ConnectionState::Failed { message } => {
-                (t("اتصال ناموفق بود", "Connection failed"), message.clone())
-            }
+    let account_line = (s.session)().map_or_else(
+        || t("در حال بارگذاری حساب…", "Loading account…").to_owned(),
+        |info| {
+            let plan = if info.is_premium {
+                t("پریمیوم", "Premium")
+            } else {
+                t("رایگان", "Free")
+            };
+            let name = if info.username.is_empty() {
+                t("حساب Windscribe", "Windscribe account").to_owned()
+            } else {
+                info.username
+            };
+            format!("{name} · {plan}")
         },
-    };
+    );
 
-    let connect_to = {
-        let service = service.clone();
-        move |server: DataCenter| {
-            if pending().is_some() {
-                return; // debounce: one action at a time, never queued
-            }
-            let Some(service) = service.clone() else {
-                return;
-            };
-            pending.set(Some(Pending::Connecting));
-            busy.set(true);
-            error.set(None);
-            notice.set(None);
-            selected_id.set(Some(server.id));
-            push_log(format!(
-                "connecting to {} — {}",
-                server.country_name,
-                server.display_name()
-            ));
-            spawn(async move {
-                let result_flash = match service.connect(server).await {
-                    Ok(new_status) => {
-                        push_log(format!("helper state: {:?}", new_status.state));
-                        let landed = new_status.state.is_connected();
-                        status.set(Some(new_status));
-                        if landed { Flash::On } else { Flash::Off }
-                    }
-                    Err(err) => {
-                        push_log(format!("connect failed: {err}"));
-                        error.set(Some(err.to_string()));
-                        Flash::Off
-                    }
-                };
-                pending.set(None);
-                busy.set(false);
-                flash.set(Some(result_flash));
-                spawn(async move {
-                    tokio::time::sleep(Duration::from_millis(1500)).await;
-                    if flash() == Some(result_flash) {
-                        flash.set(None);
-                    }
-                });
-            });
-        }
-    };
+    let list = (s.servers)();
+    let premium = (s.session)().is_some_and(|info| info.is_premium);
+    let no_reply = t("بدون پاسخ", "No reply");
 
-    let power_click = {
-        let service = service.clone();
-        let mut connect_to = connect_to.clone();
-        move |_| {
-            if pending().is_some() {
-                return; // debounce: ignore clicks while an action runs
-            }
-            // Manual disconnect always wins — including while the
-            // watchdog is reconnecting on its own. (Previously the
-            // busy state swallowed the click and the user could not
-            // stop an automatic reconnect.)
-            if connected || helper_busy {
-                let Some(service) = service.clone() else {
-                    return;
-                };
-                pending.set(Some(Pending::Disconnecting));
-                busy.set(true);
-                spawn(async move {
-                    match service.disconnect().await {
-                        Ok(new_status) => status.set(Some(new_status)),
-                        Err(err) => error.set(Some(err.to_string())),
-                    }
-                    pending.set(None);
-                    busy.set(false);
-                    flash.set(Some(Flash::Off));
-                    spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(1500)).await;
-                        if flash() == Some(Flash::Off) {
-                            flash.set(None);
-                        }
-                    });
-                });
-                return;
-            }
-            let list = servers();
-            let chosen = selected_id()
-                .and_then(|id| list.iter().find(|s| s.id == id).cloned())
-                .or_else(|| list.first().cloned());
-            match chosen {
-                Some(server) => connect_to(server),
-                None => error.set(Some(
-                    t(
-                        "سروری برای اتصال نیست.",
-                        "No server available to connect to.",
-                    )
-                    .into(),
-                )),
-            }
-        }
-    };
-
-    let ping_click = {
-        let service = service.clone();
-        move |_| {
-            let Some(service) = service.clone() else {
-                return;
-            };
-            pinging.set(true);
-            let list = servers();
-            spawn(async move {
-                let results = service.ping_all(&list).await;
-                pings.set(results);
-                pinging.set(false);
-            });
-        }
-    };
-
-    let fastest_click = {
-        let mut connect_to = connect_to.clone();
-        move |_| {
-            let list = servers();
-            let ping_map = pings();
-            let best = list
-                .iter()
-                .filter_map(|s| ping_map.get(&s.id).copied().flatten().map(|ms| (ms, s)))
-                .min_by_key(|(ms, _)| *ms)
-                .map(|(_, s)| s.clone());
-            match best {
-                Some(server) => connect_to(server),
-                None => notice.set(Some(
-                    t(
-                        "اول «پینگ همه» را بزن تا سریع‌ترین سرور معلوم شود.",
-                        "Run “Ping all” first so the fastest server is known.",
-                    )
-                    .into(),
-                )),
-            }
-        }
-    };
-
-    let refresh_click = {
-        let service = service.clone();
-        move |_| {
-            let Some(service) = service.clone() else {
-                return;
-            };
-            busy.set(true);
-            spawn(async move {
-                match service.load_servers().await {
-                    Ok((info, list)) => {
-                        session.set(Some(info));
-                        servers.set(list);
-                    }
-                    Err(err) => error.set(Some(err.to_string())),
-                }
-                busy.set(false);
-            });
-        }
-    };
-
-    let sign_out_click = {
-        let service = service.clone();
-        move |_| {
-            let Some(service) = service.clone() else {
-                return;
-            };
-            busy.set(true);
-            spawn(async move {
-                match service.sign_out().await {
-                    Ok(()) => {
-                        session.set(None);
-                        servers.set(Vec::new());
-                        status.set(None);
-                        screen.set(Screen::Login);
-                    }
-                    Err(err) => {
-                        // Local session is cleared even if the server call failed.
-                        session.set(None);
-                        servers.set(Vec::new());
-                        status.set(None);
-                        screen.set(Screen::Login);
-                        error.set(Some(err.to_string()));
-                    }
-                }
-                busy.set(false);
-            });
-        }
-    };
-
-    let diagnostics_click = {
-        let service = service.clone();
-        move |_| {
-            let Some(service) = service.clone() else {
-                return;
-            };
-            match service.export_diagnostics(&log_lines()) {
-                Ok(path) => notice.set(Some(format!(
-                    "{} {path}",
-                    t("فایل تشخیص ذخیره شد:", "Diagnostics saved to:")
-                ))),
-                Err(err) => error.set(Some(err.to_string())),
-            }
-        }
-    };
-
-    // Filter + sort: favorites first, then by ping, then name.
-    let query = search().to_lowercase();
-    let ping_map = pings();
-    let favs = favorites();
-    let mut visible: Vec<DataCenter> = servers()
-        .into_iter()
-        .filter(|s| {
+    let query = (s.search)().to_lowercase();
+    let ping_map = (s.pings)();
+    let favs = (s.favorites)();
+    let mut visible: Vec<DataCenter> = list
+        .iter()
+        .filter(|srv| {
             query.is_empty()
-                || s.country_name.to_lowercase().contains(&query)
-                || s.city.to_lowercase().contains(&query)
-                || s.nick.to_lowercase().contains(&query)
-                || s.country_code.to_lowercase().contains(&query)
+                || srv.country_name.to_lowercase().contains(&query)
+                || srv.city.to_lowercase().contains(&query)
+                || srv.nick.to_lowercase().contains(&query)
+                || srv.country_code.to_lowercase().contains(&query)
         })
+        .cloned()
         .collect();
     visible.sort_by(|a, b| {
-        let fav_a = favs.contains(&a.id);
-        let fav_b = favs.contains(&b.id);
-        fav_b
-            .cmp(&fav_a)
+        let a_pro = a.pro_only && !premium;
+        let b_pro = b.pro_only && !premium;
+        a_pro
+            .cmp(&b_pro)
+            .then_with(|| {
+                let fa = favs.contains(&a.id);
+                let fb = favs.contains(&b.id);
+                fb.cmp(&fa)
+            })
             .then_with(|| {
                 let pa = ping_map.get(&a.id).copied().flatten().unwrap_or(u32::MAX);
                 let pb = ping_map.get(&b.id).copied().flatten().unwrap_or(u32::MAX);
@@ -1257,248 +1843,453 @@ fn main_view(
     });
     let fastest_id = visible
         .iter()
-        .filter_map(|s| ping_map.get(&s.id).copied().flatten().map(|ms| (ms, s.id)))
+        .filter_map(|srv| {
+            ping_map
+                .get(&srv.id)
+                .copied()
+                .flatten()
+                .map(|ms| (ms, srv.id))
+        })
         .min_by_key(|(ms, _)| *ms)
         .map(|(_, id)| id);
 
-    let account_line = session().map_or_else(String::new, |info| {
-        let plan = if info.is_premium {
-            t("پریمیوم", "Premium")
-        } else {
-            t("رایگان", "Free")
-        };
-        format!("{} · {plan}", info.username)
-    });
-
-    let reconnecting = matches!(state, ConnectionState::Reconnecting);
-    let hero_class = match flash() {
-        Some(Flash::On) => "card hero hero-on flash-on",
-        Some(Flash::Off) => "card hero flash-off",
-        None if connected => "card hero hero-on",
-        None if reconnecting => "card hero hero-reconnecting",
-        None => "card hero",
-    };
-    let toggle_pos = toggle_position(pending(), &state, connected);
-    let toggle_class = match (toggle_pos, flash()) {
-        (TogglePos::On, Some(Flash::On)) => "toggle-switch on flash-on",
-        (TogglePos::On, _) => "toggle-switch on",
-        (TogglePos::Mid, _) => "toggle-switch mid",
-        (TogglePos::Off, Some(Flash::Off)) => "toggle-switch off flash-off",
-        (TogglePos::Off, _) => "toggle-switch off",
-    };
-    let toggle_badge = match toggle_pos {
-        TogglePos::On => "✓",
-        TogglePos::Off => "✕",
-        TogglePos::Mid => "",
-    };
-    let toggle_checked = if toggle_pos == TogglePos::On {
-        "true"
-    } else {
-        "false"
+    // Action handlers.
+    let ping_click = {
+        let service = service.clone();
+        move |_| {
+            if (s.pinging)() {
+                return;
+            }
+            let Some(service) = service.clone() else {
+                return;
+            };
+            let current_list = (s.servers)();
+            if current_list.is_empty() {
+                return;
+            }
+            s.pinging.set(true);
+            spawn(async move {
+                let results =
+                    tokio::time::timeout(Duration::from_secs(11), service.ping_all(&current_list))
+                        .await;
+                match results {
+                    Ok(map) => s.pings.set(map),
+                    Err(_) => s.notice.set(Some(
+                        t(
+                            "پینگ طول کشید؛ دوباره امتحان کن.",
+                            "Ping timed out — try again.",
+                        )
+                        .to_owned(),
+                    )),
+                }
+                s.pinging.set(false);
+            });
+        }
     };
 
+    let fastest_click = {
+        let service = service.clone();
+        move |_| {
+            if (s.pending)().is_some() {
+                return;
+            }
+            let current_list = (s.servers)();
+            if current_list.is_empty() {
+                return;
+            }
+            // Pick best ping from existing results, else run a quick ping first.
+            let existing = (s.pings)();
+            let best_now = current_list
+                .iter()
+                .filter(|srv| !srv.pro_only || premium)
+                .filter_map(|srv| {
+                    existing
+                        .get(&srv.id)
+                        .copied()
+                        .flatten()
+                        .map(|ms| (ms, srv.clone()))
+                })
+                .min_by_key(|(ms, _)| *ms)
+                .map(|(_, srv)| srv);
+            if let Some(server) = best_now {
+                s.selected_id.set(Some(server.id));
+                connect_action(service.as_ref(), lang, s, server);
+                return;
+            }
+            let Some(service) = service.clone() else {
+                return;
+            };
+            s.pinging.set(true);
+            s.notice.set(None);
+            spawn(async move {
+                let map =
+                    tokio::time::timeout(Duration::from_secs(11), service.ping_all(&current_list))
+                        .await
+                        .ok();
+                s.pinging.set(false);
+                if let Some(map) = map {
+                    let best = current_list
+                        .iter()
+                        .filter(|srv| !srv.pro_only || premium)
+                        .filter_map(|srv| {
+                            map.get(&srv.id)
+                                .copied()
+                                .flatten()
+                                .map(|ms| (ms, srv.clone()))
+                        })
+                        .min_by_key(|(ms, _)| *ms)
+                        .map(|(_, srv)| srv);
+                    match best {
+                        Some(server) => {
+                            s.pings.set(map);
+                            s.selected_id.set(Some(server.id));
+                            connect_action(Some(&service), lang, s, server);
+                        }
+                        None => s.notice.set(Some(
+                            t(
+                                "هیچ سروری به پینگ پاسخ نداد.",
+                                "No server answered the ping.",
+                            )
+                            .to_owned(),
+                        )),
+                    }
+                } else {
+                    s.notice
+                        .set(Some(t("زمان پینگ تمام شد.", "Ping timed out.").to_owned()));
+                }
+            });
+        }
+    };
+
+    let refresh_click = {
+        let service = service.clone();
+        move |_| {
+            if (s.loading_servers)() {
+                return;
+            }
+            let Some(service) = service.clone() else {
+                return;
+            };
+            s.error.set(None);
+            spawn(async move {
+                load_servers_into(&service, lang, s).await;
+            });
+        }
+    };
+
+    let sign_out_click = {
+        let service = service.clone();
+        move |_| {
+            if (s.busy)() {
+                return;
+            }
+            let Some(service) = service.clone() else {
+                return;
+            };
+            s.busy.set(true);
+            spawn(async move {
+                let _ = service.sign_out().await;
+                s.session.set(None);
+                s.servers.set(Vec::new());
+                s.status.set(None);
+                s.captcha.set(None);
+                s.secure_token.set(None);
+                s.login_step.set(LoginStep::Credentials);
+                s.busy.set(false);
+                s.screen.set(Screen::Login);
+            });
+        }
+    };
+
+    let toggle_settings = move |_| s.show_settings.set(!(s.show_settings)());
+    let toggle_log = move |_| s.show_log.set(!(s.show_log)());
+
+    let service_for_power = service.clone();
+    let service_for_diag_a = service.clone();
+    let service_for_diag_b = service.clone();
     rsx! {
         div { class: "{hero_class}",
-            div { class: "status-row",
-                button {
-                    class: "{toggle_class}",
-                    r#type: "button",
-                    role: "switch",
-                    aria_checked: "{toggle_checked}",
-                    aria_label: t("اتصال بادبان", "Badban connection"),
-                    onclick: power_click,
-                    span { class: "toggle-label label-on", {t("وصل", "ON")} }
-                    span { class: "toggle-label label-off", {t("قطع", "OFF")} }
-                    span { class: "toggle-knob",
-                        img {
-                            class: "toggle-logo",
-                            src: "data:image/png;base64,{LOGO_B64}",
-                            alt: "Badban",
-                        }
-                        if toggle_pos != TogglePos::Mid {
-                            span { class: "toggle-badge", "{toggle_badge}" }
-                        }
+            div { class: "hero-top",
+                div { class: "{state_chip_class}",
+                    span { class: "state-dot" }
+                    span { "{state_chip_text}" }
+                }
+                div { class: "plan-pill", "{account_line}" }
+            }
+            div { class: "hero-center",
+                div { class: "{power_ring_class}",
+                    button {
+                        class: "{power_btn_class}",
+                        r#type: "button",
+                        aria_label: t("دکمه اتصال و قطع", "Connect or disconnect"),
+                        onclick: move |_| power_click_action(service_for_power.as_ref(), lang, s),
+                        span { class: "icon-inline", dangerous_inner_html: POWER_SVG }
                     }
                 }
-                div {
-                    div { class: "status-title", "{status_title}" }
-                    div { class: "status-sub",
-                        "{status_sub}"
-                        if let Some(ip) = public_ip {
-                            br {}
-                            {t("آی‌پی خروجی: ", "Exit IP: ")}
-                            span { class: "ip", "{ip}" }
-                        }
-                        if let Some(current) = &current_status {
-                            if current.kill_switch_active {
-                                br {}
-                                {t("کیل‌سوییچ فعال است", "Kill switch is active")}
-                            }
-                        }
-                        if connected && pending().is_none() {
-                            div { class: "speed-row",
-                                span { class: "speed-pill", "↓ {format_rate(speed().0)}" }
-                                span { class: "speed-pill up", "↑ {format_rate(speed().1)}" }
-                            }
-                        }
+                div { class: "status-title", "{status_title}" }
+                div { class: "status-sub", "{status_sub}" }
+                if let Some(ip) = public_ip {
+                    div { class: "ip-line", "{ip}" }
+                }
+                if connected && pending_is_none(&s) {
+                    div { class: "speed-row",
+                        span { class: "speed-pill", "↓ {format_rate((s.speed)().0)}" }
+                        span { class: "speed-pill up", "↑ {format_rate((s.speed)().1)}" }
                     }
+                }
+                if kill_active && connected {
+                    div { class: "kill-note",
+                        {t("کیل‌سوییچ فعال است (فقط افت اتصال)", "Kill switch active (on tunnel drop)")}
+                    }
+                }
+            }
+        }
+
+        div { class: "servers-card",
+            div { class: "section-row",
+                span { class: "section-title", {t("سرورها", "Servers")} }
+                span { class: "section-meta",
+                    if (s.loading_servers)() {
+                        {t("در حال دریافت…", "Loading…")}
+                    } else {
+                        "{visible.len()}"
+                    }
+                }
+            }
+            div { class: "search-box",
+                span { class: "icon-inline", dangerous_inner_html: SEARCH_SVG }
+                input {
+                    r#type: "text",
+                    placeholder: t("جست‌وجوی کشور یا شهر…", "Search country or city…"),
+                    value: "{(s.search)()}",
+                    oninput: move |evt| s.search.set(evt.value()),
+                }
+            }
+            div { class: "tool-row",
+                button {
+                    class: "tool-btn",
+                    disabled: (s.pinging)() || list.is_empty(),
+                    onclick: ping_click,
+                    if (s.pinging)() {
+                        span { class: "mini-spinner" }
+                        {t("پینگ…", "Pinging…")}
+                    } else {
+                        {t("پینگ همه", "Ping all")}
+                    }
+                }
+                button {
+                    class: "tool-btn",
+                    disabled: (s.pinging)() || list.is_empty() || (s.pending)().is_some(),
+                    onclick: fastest_click,
+                    {t("سریع‌ترین", "Fastest")}
+                }
+                button {
+                    class: "tool-btn",
+                    disabled: (s.loading_servers)(),
+                    onclick: refresh_click,
+                    {t("تازه‌سازی", "Refresh")}
+                }
+            }
+            div { class: "server-list",
+                if (s.loading_servers)() && visible.is_empty() {
+                    div { class: "empty",
+                        div { class: "spinner" }
+                        {t("در حال گرفتن فهرست سرورها…", "Loading servers…")}
+                    }
+                } else if visible.is_empty() {
+                    div { class: "empty",
+                        {t("سروری پیدا نشد.", "No matching servers.")}
+                    }
+                }
+                for server in &visible {
+                    {server_row(server, s, lang, service.clone(), fastest_id, no_reply)}
+                }
+            }
+        }
+
+        div { class: "bottom-wrap",
+            div { class: "settings-bar",
+                button { class: "link-btn accent", onclick: toggle_settings,
+                    {t("تنظیمات و گزارش", "Settings & logs")}
                 }
                 div { class: "spacer" }
-                div { class: "account-line", "{account_line}" }
+                button { class: "link-btn", onclick: move |_| run_diagnostics(service_for_diag_a.as_ref(), lang, s),
+                    {t("گزارش تشخیص", "Diagnostics")}
+                }
             }
         }
-        div { class: "toolbar",
-            div { class: "search",
-                span { "🔍" }
-                input {
-                    placeholder: t("جست‌وجوی کشور یا شهر…", "Search country or city…"),
-                    value: "{search}",
-                    oninput: move |evt| search.set(evt.value()),
-                }
-            }
-            button { class: "btn secondary", disabled: pinging(), onclick: ping_click,
-                if pinging() {
-                    {t("در حال پینگ…", "Pinging…")}
-                } else {
-                    {t("پینگ همه", "Ping all")}
-                }
-            }
-            button { class: "btn", disabled: state_busy, onclick: fastest_click,
-                {t("سریع‌ترین", "Fastest")}
-            }
-            button { class: "btn secondary", disabled: busy(), onclick: refresh_click,
-                {t("تازه‌سازی", "Refresh")}
-            }
-        }
-        div { class: "server-list",
-            if visible.is_empty() {
-                div { class: "empty",
-                    {t("سروری پیدا نشد.", "No servers found.")}
-                }
-            }
-            for server in visible {
-                {
-                    let id = server.id;
-                    let is_fav = favs.contains(&id);
-                    let ping = ping_map.get(&id).copied();
-                    let ping_text = match ping {
-                        Some(Some(ms)) => format!("{ms} ms"),
-                        Some(None) => t("بدون پاسخ", "no reply").to_owned(),
-                        None => "—".to_owned(),
-                    };
-                    let flag = flag_svg(&server.country_code);
-                    let mut connect_to_row = connect_to.clone();
-                    let server_for_click = server.clone();
-                    let service_for_fav = service.clone();
-                    rsx! {
+        if (s.show_settings)() {
+            div { class: "sheet-layer",
+                div { class: "sheet-backdrop", onclick: move |_| s.show_settings.set(false) }
+                div { class: "settings-sheet",
+                    div { class: "sheet-header",
+                        span { class: "sheet-title", {t("تنظیمات و گزارش", "Settings & logs")} }
+                        div { class: "spacer" }
+                        button { class: "chip-btn", onclick: move |_| s.show_settings.set(false), {t("بستن", "Close")} }
+                    }
+                    div { class: "setting-item",
                         div {
-                            key: "{id}",
-                            class: if selected_id() == Some(id) { "server selected" } else { "server" },
-                            onclick: move |_| {
-                                selected_id.set(Some(id));
-                                if !connected {
-                                    connect_to_row(server_for_click.clone());
+                            div { class: "setting-text", {t("کیل‌سوییچ (محافظ افت اتصال)", "Kill switch")} }
+                            div { class: "setting-desc",
+                                {t("اگر تونل وسط کار بریزد اینترنت مستقیم را موقتاً می‌بندد؛ با «قطع» یا «خروج» کاملاً آزاد می‌شود.",
+                                   "Blocks direct internet only on an unexpected tunnel drop. Always released on Stop or Exit.")}
+                            }
+                        }
+                        input {
+                            r#type: "checkbox",
+                            checked: (s.kill_switch)(),
+                            onchange: {
+                                let service = service.clone();
+                                move |evt: Event<FormData>| {
+                                    let value = evt.checked();
+                                    s.kill_switch.set(value);
+                                    if let Some(service) = &service {
+                                        let _ = service.update_settings(|st| st.kill_switch = value);
+                                    }
                                 }
                             },
-                            div { class: "flag",
-                                if let Some(svg) = flag {
-                                    div { dangerous_inner_html: svg }
-                                } else {
-                                    div { class: "flag-fallback", "🌐" }
-                                }
+                        }
+                    }
+                    div { class: "setting-item",
+                        div {
+                            div { class: "setting-text", {t("دسترسی به شبکه خانگی (LAN)", "Direct LAN access")} }
+                            div { class: "setting-desc",
+                                {t("اجازه می‌دهد پرینتر و دستگاه‌های داخل خانه بدون پروکسی دیده شوند.", "Keep local devices reachable directly.")}
                             }
-                            div { class: "server-main",
-                                div { class: "server-name",
-                                    "{server.country_name}"
-                                    if server.pro_only {
-                                        " "
-                                        span { class: "badge", "PRO" }
-                                    }
-                                    if fastest_id == Some(id) {
-                                        " "
-                                        span { class: "badge fast", {t("سریع‌ترین", "FASTEST")} }
-                                    }
+                        }
+                        input {
+                            r#type: "checkbox",
+                            checked: (s.allow_lan)(),
+                            onchange: move |evt: Event<FormData>| {
+                                let value = evt.checked();
+                                s.allow_lan.set(value);
+                                if let Some(service) = &service {
+                                    let _ = service.update_settings(|st| st.allow_lan = value);
                                 }
-                                div { class: "server-meta", "{server.display_name()}" }
+                            },
+                        }
+                    }
+                    div { class: "settings-actions",
+                        button { class: "link-btn", onclick: toggle_log,
+                            {t("نمایش لاگ", "Toggle log")}
+                        }
+                        button { class: "link-btn", onclick: move |_| run_diagnostics(service_for_diag_b.as_ref(), lang, s),
+                            {t("ذخیره گزارش تشخیص", "Save diagnostics")}
+                        }
+                        button { class: "link-btn", disabled: (s.busy)(), onclick: sign_out_click,
+                            {t("خروج از حساب Windscribe", "Sign out of account")}
+                        }
+                    }
+                    if (s.show_log)() {
+                        div { class: "log",
+                            for line in (s.log_lines)() {
+                                div { "{line}" }
                             }
-                            span { class: ping_class(ping), "{ping_text}" }
-                            button {
-                                class: if is_fav { "star fav" } else { "star" },
-                                onclick: move |evt| {
-                                    evt.stop_propagation();
-                                    let mut next = favorites();
-                                    if next.contains(&id) {
-                                        next.retain(|fav| *fav != id);
-                                    } else {
-                                        next.push(id);
-                                    }
-                                    favorites.set(next.clone());
-                                    if let Some(service) = &service_for_fav {
-                                        let _ = service.update_settings(|settings| {
-                                            settings.favorites = next;
-                                        });
-                                    }
-                                },
-                                if is_fav { "★" } else { "☆" }
+                            if (s.log_lines)().is_empty() {
+                                div { "No log entries yet." }
                             }
                         }
                     }
                 }
             }
         }
-        div { class: "card", style: "padding: 13px 18px;",
-            div { class: "settings",
-                label { class: "toggle",
-                    input {
-                        r#type: "checkbox",
-                        checked: kill_switch(),
-                        onchange: {
-                            let service = service.clone();
-                            move |evt: Event<FormData>| {
-                                let value = evt.checked();
-                                kill_switch.set(value);
-                                if let Some(service) = &service {
-                                    let _ = service.update_settings(|s| s.kill_switch = value);
-                                }
-                            }
-                        },
-                    }
-                    {t("کیل‌سوییچ (قطع ترافیک هنگام افت موتور)", "Kill switch (block traffic if the engine drops)")}
-                }
-                label { class: "toggle",
-                    input {
-                        r#type: "checkbox",
-                        checked: allow_lan(),
-                        onchange: {
-                            let service = service;
-                            move |evt: Event<FormData>| {
-                                let value = evt.checked();
-                                allow_lan.set(value);
-                                if let Some(service) = &service {
-                                    let _ = service.update_settings(|s| s.allow_lan = value);
-                                }
-                            }
-                        },
-                    }
-                    {t("دسترسی مستقیم به شبکه‌ی محلی (LAN)", "Direct LAN access")}
-                }
-                div { class: "spacer" }
-                button { class: "chip-btn", onclick: diagnostics_click,
-                    {t("خروجی تشخیص", "Diagnostics")}
-                }
-                button {
-                    class: "chip-btn",
-                    onclick: move |_| show_log.set(!show_log()),
-                    {t("لاگ", "Log")}
-                }
-                button { class: "chip-btn", disabled: busy(), onclick: sign_out_click,
-                    {t("خروج از حساب", "Sign out")}
+    }
+}
+
+fn pending_is_none(s: &UiSignals) -> bool {
+    (s.pending)().is_none()
+}
+
+fn server_row(
+    server: &DataCenter,
+    mut s: UiSignals,
+    lang: Language,
+    service: Option<Service>,
+    fastest_id: Option<i64>,
+    no_reply: &str,
+) -> Element {
+    let id = server.id;
+    let is_fav = (s.favorites)().contains(&id);
+    let ping = (s.pings)().get(&id).copied();
+    let ping_text = ping_label_for(ping, no_reply);
+    let flag = flag_svg(&server.country_code);
+    let is_selected = (s.selected_id)() == Some(id);
+    let connected = (s.status)()
+        .as_ref()
+        .is_some_and(|st| st.state.is_connected());
+    let is_live = connected
+        && (s.status)()
+            .as_ref()
+            .and_then(|st| st.label.as_deref())
+            .is_some_and(|lbl| lbl.starts_with(&server.country_name));
+
+    let row_class = if is_live {
+        "server live"
+    } else if is_selected {
+        "server selected"
+    } else {
+        "server"
+    };
+
+    let server_for_click = server.clone();
+    let service_for_star = service.clone();
+    let service_for_row_btn = service;
+    let is_fastest = fastest_id == Some(id);
+
+    rsx! {
+        div {
+            key: "{id}",
+            class: "{row_class}",
+            onclick: move |_| s.selected_id.set(Some(id)),
+            div { class: "flag",
+                if let Some(svg) = flag {
+                    div { dangerous_inner_html: "{svg}" }
+                } else {
+                    div { class: "flag-fallback", "•" }
                 }
             }
-            if show_log() {
-                div { class: "log", style: "margin-top: 12px;",
-                    for line in log_lines() {
-                        div { "{line}" }
+            div { class: "server-main",
+                div { class: "server-name",
+                    "{server.country_name}"
+                    if server.pro_only {
+                        span { class: "badge", "PRO" }
+                    }
+                    if is_fastest {
+                        span { class: "badge fast", {lang.pick("سریع", "BEST")} }
+                    }
+                }
+                div { class: "server-meta", "{server.display_name()}" }
+            }
+            span { class: ping_class(ping), "{ping_text}" }
+            button {
+                class: if is_fav { "star fav" } else { "star" },
+                aria_label: lang.pick("علاقه‌مندی", "Favorite"),
+                onclick: move |evt| {
+                    evt.stop_propagation();
+                    let mut next = (s.favorites)();
+                    if next.contains(&id) {
+                        next.retain(|f| *f != id);
+                    } else {
+                        next.push(id);
+                    }
+                    s.favorites.set(next.clone());
+                    if let Some(svc) = &service_for_star {
+                        let _ = svc.update_settings(|st| st.favorites = next);
+                    }
+                },
+                if is_fav { "★" } else { "☆" }
+            }
+            if is_selected && !is_live {
+                button {
+                    class: "row-connect",
+                    onclick: move |evt| {
+                        evt.stop_propagation();
+                        connect_action(service_for_row_btn.as_ref(), lang, s, server_for_click.clone());
+                    },
+                    if (s.pending)().is_some() {
+                        "···"
+                    } else {
+                        {lang.pick("اتصال", "Connect")}
                     }
                 }
             }
@@ -1507,46 +2298,72 @@ fn main_view(
 }
 
 #[cfg(test)]
-mod toggle_tests {
-    use super::{Pending, TogglePos, toggle_position};
+mod ui_tests {
+    use super::{
+        LoginStep, Pending, PowerVisual, describe_error, friendly_raw, power_visual,
+        push_trail_pair,
+    };
+    use crate::error::Error;
+    use crate::i18n::Language;
     use crate::state::ConnectionState;
 
     #[test]
-    fn knob_position_follows_real_state_only() {
+    fn power_visual_states() {
         let off = ConnectionState::Disconnected;
         let on = ConnectionState::Connected { public_ip: None };
-        // Settled states.
-        assert_eq!(toggle_position(None, &off, false), TogglePos::Off);
-        assert_eq!(toggle_position(None, &on, true), TogglePos::On);
-        // Helper-driven transitions sit in the middle, never fake-on.
+        assert_eq!(power_visual(None, &off, false), PowerVisual::Off);
+        assert_eq!(power_visual(None, &on, true), PowerVisual::On);
         assert_eq!(
-            toggle_position(None, &ConnectionState::Connecting, false),
-            TogglePos::Mid
+            power_visual(None, &ConnectionState::Connecting, false),
+            PowerVisual::Connecting
         );
         assert_eq!(
-            toggle_position(None, &ConnectionState::Reconnecting, false),
-            TogglePos::Mid
+            power_visual(Some(Pending::Disconnecting), &off, false),
+            PowerVisual::Stopping
         );
-        // A click in flight is mid from either direction, so rapid
-        // repeat clicks (debounced by pending) cannot flip it around.
+        // During Pending::Connecting user sees Connecting and can still cancel.
         assert_eq!(
-            toggle_position(Some(Pending::Connecting), &off, false),
-            TogglePos::Mid
+            power_visual(Some(Pending::Connecting), &off, false),
+            PowerVisual::Connecting
         );
+    }
+
+    #[test]
+    fn login_steps_are_distinct() {
+        assert_ne!(LoginStep::Credentials, LoginStep::Captcha);
+    }
+
+    #[test]
+    fn trail_keeps_last_50_aligned_points() {
+        let mut trail = Vec::new();
+        for i in 0..120_i64 {
+            push_trail_pair(&mut trail, (i % 221, (i % 150) + 100));
+        }
+        assert_eq!(trail.len(), 50);
+        let last = trail.last().copied();
+        assert!(last.is_some_and(|p| p.0 == 119));
+    }
+
+    #[test]
+    fn error_messages_are_friendly() {
+        let two_fa = Error::Api {
+            code: Some("1340".into()),
+            message: "2fa required".into(),
+        };
+        assert!(two_fa.is_two_factor_required());
+        assert!(describe_error(&two_fa, Language::Fa).contains("دو مرحله‌ای"));
+
+        let wrong_pw = Error::Api {
+            code: Some("702".into()),
+            message: "Could not log in with provided credentials".into(),
+        };
         assert_eq!(
-            toggle_position(Some(Pending::Disconnecting), &on, false),
-            TogglePos::Mid
+            describe_error(&wrong_pw, Language::En),
+            "Wrong username or password."
         );
-        // Failed is off, honestly.
-        assert_eq!(
-            toggle_position(
-                None,
-                &ConnectionState::Failed {
-                    message: "x".into()
-                },
-                false
-            ),
-            TogglePos::Off
-        );
+
+        let proxy_403 = "helper error: tunnel engine error: proxy CONNECT returned HTTP 403";
+        assert!(friendly_raw(proxy_403, Language::Fa).contains("PRO"));
+        assert_eq!(friendly_raw("connection superseded", Language::Fa), "");
     }
 }

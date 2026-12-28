@@ -1,19 +1,17 @@
 //! Elevated helper: owns the sing-box process and the kill switch.
 //!
-//! The helper runs as administrator (UAC) only while a tunnel is wanted. It
-//! re-validates hostnames and credentials from IPC, verifies engine file
-//! hashes before every launch, keeps the credential-bearing config in a
-//! random-named file inside a protected directory only until the engine has
-//! started, and restarts the engine if it dies.
-//!
-//! Stability contract (beta.7): the first host whose launch + probe
-//! succeeds is pinned for the whole session — hostname *and* resolved
-//! IP. The watchdog (see `watchdog`) probes through that same pinned
-//! host, updates the displayed public IP if the server rotates it, and
-//! reconnects only to that same host with bounded backoff when the
-//! connection is truly lost. Nothing ever rotates hosts mid-session,
-//! and a manual disconnect (generation bump) always wins over any
-//! in-flight launch, probe, or backoff sleep.
+//! Lifecycle guarantees (beta.8):
+//! - IPC `Connect` starts a background connection worker and answers
+//!   immediately with `Connecting`, so the pipe loop never blocks behind a
+//!   multi-second tunnel setup. `Disconnect` and `Status` are handled on
+//!   their own pipe threads and always win via a generation bump.
+//! - Engine readiness is detected by the real TUN interface coming up while
+//!   the process stays alive (not stdout parsing, since sing-box writes logs
+//!   to its configured log file and `warn` level suppresses banners).
+//! - Kill-switch WFP rules are installed only once the TUN adapter exists,
+//!   allow TUN-bound traffic, and are removed on disconnect, failure and
+//!   helper exit. A failed connect never leaves the PC without internet.
+//! - A manual disconnect or newer connect aborts any in-flight attempt.
 
 use crate::config::{ConfigOptions, ResolvedHost, build_config};
 use crate::error::{Error, Result};
@@ -33,6 +31,36 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// Maximum time to wait for one sing-box instance's TUN adapter.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Overall establishment budget across candidate hosts.
+const CONNECT_BUDGET: Duration = Duration::from_secs(75);
+/// Idle time in Disconnected/Failed with no requests before helper exits.
+const IDLE_EXIT_AFTER: Duration = Duration::from_secs(90);
+
+/// Appends a redacted line to `helper.log` (capped size) for diagnostics.
+pub fn helper_log(line: &str) {
+    let Ok(dir) = crate::platform::protected_data_dir() else {
+        return;
+    };
+    let path = dir.join("helper.log");
+    if let Ok(meta) = std::fs::metadata(&path) {
+        if meta.len() > 512 * 1024 {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{}", redact_line(line, &[]));
+    }
+}
 
 /// Directory containing the bundled engine, next to the executable.
 #[must_use]
@@ -63,10 +91,10 @@ pub fn sha256_file(path: &Path) -> Result<String> {
 }
 
 fn verify_file(path: &Path, expected_sha256: &str, label: &str) -> Result<()> {
-    let actual = sha256_file(path)?;
+    let actual = sha256_file(path).map_err(|e| Error::Fatal(e.to_string()))?;
     if actual != expected_sha256 {
         return Err(Error::Fatal(format!(
-            "{label} integrity check failed (expected {expected_sha256}, got {actual}); reinstall WindBro"
+            "{label} integrity check failed; reinstall Badban"
         )));
     }
     Ok(())
@@ -101,21 +129,11 @@ pub fn resolve_host(hostname: &str) -> Result<ResolvedHost> {
     })
 }
 
-/// Probe endpoints tried in order. Two independent services so one
-/// endpoint's outage cannot make a healthy tunnel look dead (the
-/// watchdog requires repeated failures, and each probe only fails
-/// when *both* endpoints are unreachable through the proxy).
+/// Probe endpoints tried in order.
 const PROBE_ENDPOINTS: [&str; 2] = ["api.ipify.org", "checkip.amazonaws.com"];
 
-/// Probes the real proxy path through the session's one pinned host
-/// and returns the public IP seen through it. This is what turns
-/// `Connecting` into `Connected`, and what the watchdog repeats.
-///
-/// The TCP connection goes to the pinned IP (never a fresh DNS lookup,
-/// which could land on a different server with a different exit IP);
-/// TLS still verifies against the hostname. The probe is a single new
-/// CONNECT, exactly like one app flow: it does not touch the TUN,
-/// existing connections, or the pinned host choice.
+/// Probes the real proxy path through the session's one pinned host and
+/// returns the public IP seen through it.
 pub async fn probe_public_ip(host: &ResolvedHost, creds: &ProxyCreds) -> Result<Option<String>> {
     let hostname = validate_proxy_hostname(&host.hostname)?;
     let pinned = ResolvedHost {
@@ -155,31 +173,29 @@ async fn probe_endpoint(
         .map_err(|_| Error::Validation("invalid proxy hostname".into()))?;
     let stream = tokio::net::TcpStream::connect((host.address, 443))
         .await
-        .map_err(|e| Error::Engine(format!("proxy probe connect failed: {e}")))?;
+        .map_err(|e| Error::Engine(format!("proxy connect failed: {e}")))?;
     let _ = stream.set_nodelay(true);
     let mut tls = connector
         .connect(proxy_name, stream)
         .await
-        .map_err(|e| Error::Engine(format!("proxy probe TLS failed: {e}")))?;
+        .map_err(|e| Error::Engine(format!("proxy TLS handshake failed: {e}")))?;
 
     let request = crate::watchdog::connect_request(endpoint, &creds.username, &creds.password);
     tls.write_all(request.as_bytes())
         .await
-        .map_err(|e| Error::Engine(format!("proxy probe CONNECT write failed: {e}")))?;
+        .map_err(|e| Error::Engine(format!("proxy CONNECT write failed: {e}")))?;
     tls.flush()
         .await
-        .map_err(|e| Error::Engine(format!("proxy probe CONNECT flush failed: {e}")))?;
+        .map_err(|e| Error::Engine(format!("proxy CONNECT flush failed: {e}")))?;
     let head = read_http_head(&mut tls).await?;
     let status = crate::watchdog::parse_http_status(&head)
-        .ok_or_else(|| Error::Engine("proxy probe CONNECT response was not HTTP".into()))?;
+        .ok_or_else(|| Error::Engine("proxy CONNECT response was not HTTP".into()))?;
     if status != 200 {
         return Err(Error::Engine(format!(
-            "proxy probe CONNECT returned HTTP {status}"
+            "proxy CONNECT returned HTTP {status}"
         )));
     }
 
-    // Inside the CONNECT tunnel: verified TLS to the endpoint itself,
-    // so the reported IP is the real exit IP, not a proxy claim.
     let endpoint_name = rustls::pki_types::ServerName::try_from(endpoint.to_owned())
         .map_err(|_| Error::Validation("invalid probe endpoint".into()))?;
     let mut inner = connector
@@ -218,16 +234,10 @@ async fn probe_endpoint(
         .position(|window| window == b"\r\n\r\n")
         .map_or(response.len(), |pos| pos + 4);
     let body = String::from_utf8_lossy(&response[body_start..]);
-    // A 200 without a parseable IP still proves the proxy path works;
-    // the caller keeps the previously displayed IP in that case.
     Ok(crate::watchdog::parse_ip_body(&body))
 }
 
 /// Reads one HTTP response head (up to the blank line), capped.
-/// Any bytes past the head are an error: after a CONNECT 200 the next
-/// bytes must be the endpoint's TLS ServerHello, which we have not
-/// asked for yet, so a proxy sending more is not speaking the protocol
-/// we verified.
 async fn read_http_head<S>(stream: &mut S) -> Result<Vec<u8>>
 where
     S: tokio::io::AsyncRead + Unpin,
@@ -239,21 +249,21 @@ where
         if let Some(pos) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
             if buffer.len() > pos + 4 {
                 return Err(Error::Engine(
-                    "proxy probe CONNECT sent unexpected extra bytes".into(),
+                    "proxy CONNECT sent unexpected extra bytes".into(),
                 ));
             }
             return Ok(buffer);
         }
         if buffer.len() > 8192 {
-            return Err(Error::Engine("proxy probe response head too large".into()));
+            return Err(Error::Engine("proxy response head too large".into()));
         }
         let read = stream
             .read(&mut chunk)
             .await
-            .map_err(|e| Error::Engine(format!("proxy probe read failed: {e}")))?;
+            .map_err(|e| Error::Engine(format!("proxy read failed: {e}")))?;
         if read == 0 {
             return Err(Error::Engine(
-                "proxy probe connection closed before answering".into(),
+                "proxy connection closed before answering".into(),
             ));
         }
         buffer.extend_from_slice(&chunk[..read]);
@@ -261,15 +271,7 @@ where
 }
 
 struct Target {
-    /// Establishment-time candidates, best first. Once one host's
-    /// launch + probe succeeds this collapses to that single hostname
-    /// and `pinned` is set; from then on nothing rotates hosts.
     hostnames: Vec<String>,
-    /// The session's one fixed host (hostname + resolved IP), set on
-    /// the first successful probe and reused for every watchdog probe
-    /// and reconnect — never re-resolved, so a reconnect lands on the
-    /// exact same server and the exit IP stays as stable as the
-    /// server allows.
     pinned: Option<ResolvedHost>,
     creds: ProxyCreds,
     allow_lan: bool,
@@ -281,17 +283,15 @@ struct Inner {
     state: ConnectionState,
     label: Option<String>,
     child: Option<Child>,
-    /// Generation that launched `child`; a stale supervisor/connect
-    /// must never kill a newer session's engine.
     child_generation: u64,
     job: Option<crate::platform::JobGuard>,
     kill_switch: Option<crate::platform::KillSwitchGuard>,
-    /// Generation the kill-switch guard belongs to (same reason).
     kill_switch_generation: u64,
     target: Option<Target>,
     stopping: bool,
     generation: u64,
     restarts: u32,
+    last_activity: Instant,
 }
 
 /// Shared helper state.
@@ -318,9 +318,35 @@ impl Helper {
                 stopping: false,
                 generation: 0,
                 restarts: 0,
+                last_activity: Instant::now(),
             })),
             runtime,
         }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        match self.inner.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        }
+    }
+
+    fn touch(&self) {
+        self.lock().last_activity = Instant::now();
+    }
+
+    /// Whether an unused, disconnected helper may exit on its own.
+    /// Does not touch `last_activity` (unlike `status`) so the watchdog's own
+    /// checks never keep it alive.
+    #[must_use]
+    pub fn should_idle_exit(&self) -> bool {
+        let inner = self.lock();
+        matches!(
+            inner.state,
+            ConnectionState::Disconnected | ConnectionState::Failed { .. }
+        ) && inner.child.is_none()
+            && inner.kill_switch.is_none()
+            && inner.last_activity.elapsed() > IDLE_EXIT_AFTER
     }
 
     fn status_locked(inner: &Inner) -> HelperStatus {
@@ -332,17 +358,16 @@ impl Helper {
         }
     }
 
-    /// Current status snapshot.
+    /// Current status snapshot (non-blocking beyond a short mutex hold).
     #[must_use]
     pub fn status(&self) -> HelperStatus {
-        match self.inner.lock() {
-            Ok(inner) => Self::status_locked(&inner),
-            Err(poisoned) => Self::status_locked(&poisoned.into_inner()),
-        }
+        Self::status_locked(&self.lock())
     }
 
-    /// Handles one IPC request.
+    /// Handles one IPC request. `Connect` is non-blocking: it starts a
+    /// background worker and immediately returns `Connecting`.
     pub fn handle(&self, request: HelperRequest) -> HelperResponse {
+        self.touch();
         let result = match request {
             HelperRequest::Connect {
                 hostnames,
@@ -350,7 +375,7 @@ impl Helper {
                 allow_lan,
                 kill_switch,
                 label,
-            } => self.connect(Target {
+            } => self.start_connect(Target {
                 hostnames,
                 pinned: None,
                 creds,
@@ -374,8 +399,7 @@ impl Helper {
         }
     }
 
-    fn connect(&self, target: Target) -> Result<HelperStatus> {
-        // Validate before touching any existing tunnel.
+    fn start_connect(&self, target: Target) -> Result<HelperStatus> {
         if target.hostnames.is_empty() || target.hostnames.len() > 4 {
             return Err(Error::Validation("invalid host count".into()));
         }
@@ -386,114 +410,157 @@ impl Helper {
             return Err(Error::Validation("proxy credentials are empty".into()));
         }
 
-        let label = target.label.clone();
-        let (generation, previous_generation) = {
+        let (generation, previous_generation, old_kill_switch) = {
             let mut inner = self.lock();
             let previous_generation = inner.generation;
             inner.stopping = false;
             inner.generation += 1;
             inner.state = ConnectionState::Connecting;
-            inner.label = Some(label);
+            inner.label = Some(target.label.clone());
             inner.restarts = 0;
+            let old_ks = inner.kill_switch.take();
+            inner.kill_switch_generation = inner.generation;
             inner.target = Some(target);
-            (inner.generation, previous_generation)
+            (inner.generation, previous_generation, old_ks)
         };
+        // Remove any previous session's kill switch before starting.
+        drop(old_kill_switch);
+
+        let helper = self.clone();
+        std::thread::spawn(move || helper.run_connect(generation, previous_generation));
+        Ok(self.status())
+    }
+
+    fn run_connect(&self, generation: u64, previous_generation: u64) {
         self.stop_child_up_to(previous_generation);
-        // Establishment-time fallback ONLY: hosts arrive ordered by a
-        // real pre-connect ping (fastest first). The first host whose
-        // launch + real proxy probe succeeds becomes the session's one
-        // fixed host — the engine config contains no urltest, so the
-        // exit IP cannot change and live connections are never killed
-        // by a host switch mid-session.
-        let attempts = self
+        let candidates: Vec<String> = self
             .lock()
             .target
             .as_ref()
-            .map_or(0, |target| target.hostnames.len());
+            .map_or_else(Vec::new, |t| t.hostnames.clone());
+
+        let deadline = Instant::now() + CONNECT_BUDGET;
         let mut last_error: Option<Error> = None;
-        for attempt in 0..attempts {
-            match self.launch_and_probe(generation) {
+
+        for hostname in candidates {
+            if !self.is_current(generation) {
+                self.stop_child_exact(generation);
+                return;
+            }
+            if Instant::now() >= deadline {
+                last_error = Some(Error::Engine(
+                    "connection timed out while trying proxy servers".into(),
+                ));
+                break;
+            }
+            let resolved = resolve_host(&hostname);
+            let resolved = match resolved {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    last_error = Some(error);
+                    continue;
+                }
+            };
+            if !self.is_current(generation) {
+                self.stop_child_exact(generation);
+                return;
+            }
+            match self.launch_and_probe(generation, resolved) {
                 Ok(()) => {
                     self.spawn_supervisor(generation);
-                    return Ok(self.status());
+                    return;
                 }
                 Err(error) => {
                     if !self.is_current(generation) {
-                        // Manual disconnect / newer connect won while we
-                        // were launching: do not rotate, do not mark
-                        // Failed, do not touch the newer session.
-                        return Err(error);
+                        self.stop_child_exact(generation);
+                        return;
                     }
+                    let fatal = error.is_fatal();
                     last_error = Some(error);
                     self.stop_child_exact(generation);
-                    if attempt + 1 < attempts {
-                        // Rotate so the next launch tries the next host;
-                        // a success leaves it first, fixed for restarts.
-                        let mut inner = self.lock();
-                        if inner.generation == generation && !inner.stopping {
-                            if let Some(target) = inner.target.as_mut() {
-                                target.hostnames.rotate_left(1);
-                            }
-                        }
+                    if fatal {
+                        break;
                     }
                 }
             }
         }
-        let error =
-            last_error.unwrap_or_else(|| Error::Validation("no proxy host to connect to".into()));
+
+        // Failed establishment must NEVER leave the user offline: stop the
+        // engine, remove kill-switch filters and clear target state.
         if self.is_current(generation) {
+            self.stop_child_exact(generation);
+            self.clear_kill_switch(None);
+            let message = last_error.map_or_else(
+                || "no proxy host could be reached".into(),
+                |e| e.to_string(),
+            );
             let mut inner = self.lock();
-            inner.state = ConnectionState::Failed {
-                message: redact_line(&error.to_string(), &[]),
-            };
+            if inner.generation == generation && !inner.stopping {
+                inner.state = ConnectionState::Failed {
+                    message: redact_line(&message, &[]),
+                };
+                inner.target = None;
+            }
+            drop(inner);
+            crate::platform::flush_dns();
         }
-        Err(error)
     }
 
-    fn disconnect(&self) -> HelperStatus {
-        // Manual disconnect always wins: the generation bump makes
-        // every in-flight launch/probe/backoff of the old session
-        // abort, and the watchdog supervisor for it exits. Nothing
-        // reconnects after this.
-        let previous_generation = {
+    /// Manual disconnect. Always wins over any in-flight connect/probe and
+    /// removes every engine and kill-switch filter owned by this helper.
+    pub fn disconnect(&self) -> HelperStatus {
+        helper_log("disconnect requested");
+        let (child, job, kill_switch) = {
             let mut inner = self.lock();
-            let previous_generation = inner.generation;
             inner.stopping = true;
             inner.generation += 1;
             inner.target = None;
             inner.state = ConnectionState::Disconnected;
             inner.label = None;
-            previous_generation
+            inner.restarts = 0;
+            (
+                inner.child.take(),
+                inner.job.take(),
+                inner.kill_switch.take(),
+            )
         };
-        self.stop_child_up_to(previous_generation);
-        let mut inner = self.lock();
-        if inner.kill_switch_generation <= previous_generation {
-            if let Some(guard) = inner.kill_switch.take() {
-                drop(guard); // kill-switch guard implements Drop on Windows
-            }
+        drop(kill_switch);
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
         }
-        drop(inner);
+        drop(job);
         crate::platform::flush_dns();
         self.status()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        match self.inner.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+    fn clear_kill_switch(&self, exact_generation: Option<u64>) {
+        let guard = {
+            let mut inner = self.lock();
+            let matches = exact_generation.is_none_or(|g| inner.kill_switch_generation == g);
+            if matches {
+                inner.kill_switch.take()
+            } else {
+                None
+            }
+        };
+        drop(guard);
     }
 
-    /// Whether `generation` is still the live session (not manually
-    /// disconnected, not superseded by a newer connect).
     fn is_current(&self, generation: u64) -> bool {
         let inner = self.lock();
         inner.generation == generation && !inner.stopping && inner.target.is_some()
     }
 
-    /// Stops the engine only if it belongs to exactly `generation`.
-    /// A stale supervisor/connect cleaning up after itself must never
-    /// kill a newer session's engine.
+    fn kill_and_reap(mut child: Child) {
+        let _ = child.kill();
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+
     fn stop_child_exact(&self, generation: u64) {
         let (child, job) = {
             let mut inner = self.lock();
@@ -503,16 +570,12 @@ impl Helper {
                 (None, None)
             }
         };
-        if let Some(mut child) = child {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = child {
+            Self::kill_and_reap(child);
         }
         drop(job);
     }
 
-    /// Stops the engine if it belongs to `generation` or any older
-    /// session (manual disconnect / a newer connect taking over),
-    /// never a newer session's engine.
     fn stop_child_up_to(&self, generation: u64) {
         let (child, job) = {
             let mut inner = self.lock();
@@ -522,16 +585,12 @@ impl Helper {
                 (None, None)
             }
         };
-        if let Some(mut child) = child {
-            let _ = child.kill();
-            let _ = child.wait();
+        if let Some(child) = child {
+            Self::kill_and_reap(child);
         }
         drop(job);
     }
 
-    /// Sleeps in small steps so a manual disconnect / newer connect
-    /// interrupts a reconnect backoff promptly. Returns false when
-    /// the session is no longer current.
     fn sleep_while_current(&self, generation: u64, delay: Duration) -> bool {
         let deadline = Instant::now() + delay;
         loop {
@@ -546,33 +605,14 @@ impl Helper {
         }
     }
 
-    /// Launches the engine against the session's pinned host (or, only
-    /// while first connecting, the current establishment candidate)
-    /// and proves the proxy path with a real probe. Aborts without
-    /// side effects when the session was manually disconnected or
-    /// superseded while launching.
-    fn launch_and_probe(&self, generation: u64) -> Result<()> {
+    fn launch_and_probe(&self, generation: u64, resolved: ResolvedHost) -> Result<()> {
         if !self.is_current(generation) {
-            return Err(Error::Helper("connection superseded".into()));
+            return Err(Error::Cancelled);
         }
-        let (pinned, hostname, creds, allow_lan, want_kill_switch) = {
+        let (creds, allow_lan, want_kill_switch) = {
             let inner = self.lock();
-            let target = inner
-                .target
-                .as_ref()
-                .ok_or_else(|| Error::Helper("no connect target".into()))?;
-            let hostname = target
-                .hostnames
-                .first()
-                .ok_or_else(|| Error::Validation("no proxy host".into()))?
-                .clone();
-            (
-                target.pinned.clone(),
-                hostname,
-                target.creds.clone(),
-                target.allow_lan,
-                target.kill_switch,
-            )
+            let target = inner.target.as_ref().ok_or(Error::Cancelled)?;
+            (target.creds.clone(), target.allow_lan, target.kill_switch)
         };
 
         let dir = engine_dir();
@@ -582,58 +622,22 @@ impl Helper {
         let data_dir = crate::platform::protected_data_dir()?;
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| Error::io("create protected data directory", e))?;
+        let log_path = data_dir.join("engine.log");
+        let cache_path = data_dir.join("cache.db");
 
         if !self.is_current(generation) {
-            return Err(Error::Helper("connection superseded".into()));
-        }
-        // Kill switch first: if the engine then fails, traffic stays blocked
-        // rather than leaking, until the user disconnects.
-        if want_kill_switch {
-            let already = self.lock().kill_switch.is_some();
-            if already {
-                // Reused across a reconnect: it belongs to this session now.
-                self.lock().kill_switch_generation = generation;
-            } else {
-                let guard =
-                    crate::platform::KillSwitchGuard::apply(&engine_exe, &app_exe, allow_lan)?;
-                let mut inner = self.lock();
-                if inner.generation != generation || inner.stopping {
-                    drop(inner);
-                    drop(guard);
-                    return Err(Error::Helper("connection superseded".into()));
-                }
-                inner.kill_switch = guard;
-                inner.kill_switch_generation = generation;
-            }
-        } else {
-            let guard = {
-                let mut inner = self.lock();
-                if inner.kill_switch_generation <= generation {
-                    inner.kill_switch.take()
-                } else {
-                    None
-                }
-            };
-            drop(guard); // kill-switch guard implements Drop on Windows
+            return Err(Error::Cancelled);
         }
 
-        // Pinned host: reuse the exact resolved IP for every reconnect.
-        // Re-resolving could land on a different server behind the same
-        // hostname and change the exit IP — exactly what must not
-        // happen mid-session. Only establishment resolves, once.
-        let resolved = match pinned {
-            Some(pinned) => pinned,
-            None => resolve_host(&hostname)?,
-        };
         let config = build_config(
             &resolved,
             &creds,
             &ConfigOptions {
-                app_path: app_exe,
+                app_path: app_exe.clone(),
                 engine_path: engine_exe.clone(),
                 allow_lan,
-                log_path: data_dir.join("engine.log"),
-                cache_path: data_dir.join("cache.db"),
+                log_path: log_path.clone(),
+                cache_path,
             },
         )?;
         let config_text =
@@ -649,21 +653,16 @@ impl Helper {
         crate::platform::write_protected_file(&config_path, config_text.as_bytes())?;
         let config_guard = ConfigFileGuard(config_path.clone());
 
-        let check = Command::new(&engine_exe)
-            .arg("check")
-            .arg("-c")
-            .arg(&config_path)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| Error::io("run sing-box check", e))?;
-        if !check.status.success() {
-            let detail = String::from_utf8_lossy(&check.stderr);
-            return Err(Error::Fatal(format!(
-                "sing-box config check failed: {}",
-                redact_line(detail.trim(), &[creds.password.as_str(), &creds.username])
-            )));
-        }
+        run_engine_check(&engine_exe, &config_path)?;
 
+        // Start each attempt with a clean log so failure reports only show
+        // this attempt's real errors (never stale lines from a prior run).
+        let _ = std::fs::remove_file(&log_path);
+
+        helper_log(&format!(
+            "attempt gen={generation} host={} ip={}",
+            resolved.hostname, resolved.address
+        ));
         let mut command = Command::new(&engine_exe);
         command
             .arg("run")
@@ -671,91 +670,167 @@ impl Helper {
             .arg(&config_path)
             .current_dir(&dir)
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped());
         crate::platform::hide_console(&mut command);
         let mut child = command
             .spawn()
             .map_err(|e| Error::io("start sing-box", e))?;
-        let job = crate::platform::JobGuard::assign(&child);
-
-        let stdout = child.stdout.take();
-        let (started_tx, started_rx) = std::sync::mpsc::channel::<bool>();
-        if let Some(stdout) = stdout {
+        let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        if let Some(pipe) = child.stderr.take() {
+            let sink = Arc::clone(&stderr_lines);
             let password = creds.password.to_string();
             let username = creds.username.clone();
             std::thread::spawn(move || {
-                let reader = BufReader::new(stdout);
-                let mut sent = false;
+                let reader = BufReader::new(pipe);
                 for line in reader.lines() {
-                    let Ok(line) = line else { break };
-                    let line = redact_line(&line, &[&password, &username]);
-                    if !sent && line.contains("sing-box started") {
-                        let _ = started_tx.send(true);
-                        sent = true;
+                    let Ok(raw) = line else { break };
+                    let clean = strip_ansi(&raw);
+                    let clean = redact_line(&clean, &[&password, &username]);
+                    let mut guard = match sink.lock() {
+                        Ok(g) => g,
+                        Err(p) => p.into_inner(),
+                    };
+                    guard.push(clean.chars().take(220).collect());
+                    if guard.len() > 20 {
+                        let extra = guard.len() - 20;
+                        guard.drain(..extra);
                     }
                 }
-                if !sent {
-                    let _ = started_tx.send(false);
-                }
             });
         }
-        if let Some(stderr) = child.stderr.take() {
-            std::thread::spawn(move || {
-                let reader = BufReader::new(stderr);
-                for _line in reader.lines() {}
-            });
-        }
+        let job = crate::platform::JobGuard::assign(&child);
 
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            match started_rx.recv_timeout(Duration::from_millis(200)) {
-                Ok(true) => break,
-                Ok(false) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(Error::Engine("sing-box exited during startup".into()));
+        let (old_child, old_job) = {
+            let mut inner = self.lock();
+            if inner.generation != generation || inner.stopping || inner.target.is_none() {
+                drop(inner);
+                Self::kill_and_reap(child);
+                drop(job);
+                return Err(Error::Cancelled);
+            }
+            inner.child_generation = generation;
+            let old_job = inner.job.take();
+            inner.job = job;
+            (inner.child.replace(child), old_job)
+        };
+        if let Some(oc) = old_child {
+            Self::kill_and_reap(oc);
+        }
+        drop(old_job);
+
+        let detail_now = |creds: &ProxyCreds| -> String {
+            let from_log = log_tail(&log_path, 4, creds);
+            let from_err = {
+                let guard = match stderr_lines.lock() {
+                    Ok(g) => g,
+                    Err(p) => p.into_inner(),
+                };
+                if guard.is_empty() {
+                    String::new()
+                } else {
+                    format!("stderr: {}", guard.join(" | "))
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if let Ok(Some(status)) = child.try_wait() {
-                        return Err(Error::Engine(format!(
-                            "sing-box exited during startup ({status})"
-                        )));
-                    }
-                    if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(Error::Engine("sing-box did not start in time".into()));
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(Error::Engine(
-                        "sing-box output closed during startup".into(),
-                    ));
+            };
+            let combined = if from_log.is_empty() {
+                from_err
+            } else if from_err.is_empty() {
+                from_log.trim_start_matches(" — ").to_owned()
+            } else {
+                format!("{} | {}", from_log.trim_start_matches(" — "), from_err)
+            };
+            if combined.is_empty() {
+                String::new()
+            } else {
+                format!(" — {combined}")
+            }
+        };
+
+        // Readiness: process alive + real TUN interface present.
+        let started = Instant::now();
+        let tun_index = loop {
+            if !self.is_current(generation) {
+                self.stop_child_exact(generation);
+                return Err(Error::Cancelled);
+            }
+            let exited: Option<String> = {
+                let mut inner = self.lock();
+                inner
+                    .child
+                    .as_mut()
+                    .and_then(|c| c.try_wait().ok().flatten())
+                    .map(|status| status.to_string())
+            };
+            if let Some(status) = exited {
+                self.stop_child_exact(generation);
+                let tail = detail_now(&creds);
+                helper_log(&format!("sing-box exited ({status}){tail}"));
+                return Err(Error::Engine(format!(
+                    "sing-box exited during startup ({status}){tail}"
+                )));
+            }
+            if started.elapsed() >= Duration::from_millis(800) {
+                if let Some(index) = crate::platform::tun_interface_index() {
+                    break index;
                 }
             }
-        }
-        // The engine has read its config; the credential-bearing file goes.
+            if started.elapsed() >= STARTUP_TIMEOUT {
+                self.stop_child_exact(generation);
+                let tail = detail_now(&creds);
+                helper_log(&format!("tun not ready{tail}"));
+                return Err(Error::Engine(format!(
+                    "tunnel adapter did not become ready in time{tail}"
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(150));
+        };
+
+        // Engine has read its config and built the TUN adapter: remove the
+        // credential-bearing file immediately.
         drop(config_guard);
 
+        // Install a fresh kill switch scoped to THIS TUN interface index.
+        // The old session must be closed BEFORE adding the new sublayer so
+        // `FwpmSubLayerAdd0` never collides with an existing SUBLAYER_KEY.
+        // TUN routes are already live here, so dropping the old block filter
+        // cannot leak traffic outside the tunnel.
+        self.clear_kill_switch(None);
         if !self.is_current(generation) {
-            // Disconnected/superseded while the engine was starting:
-            // this engine must not become a zombie tunnel.
-            let _ = child.kill();
-            let _ = child.wait();
-            drop(job);
-            return Err(Error::Helper("connection superseded".into()));
+            self.stop_child_exact(generation);
+            return Err(Error::Cancelled);
         }
-        {
+        let new_guard = if want_kill_switch {
+            match crate::platform::KillSwitchGuard::apply(
+                &engine_exe,
+                &app_exe,
+                tun_index,
+                allow_lan,
+            ) {
+                Ok(g) => g,
+                Err(error) => {
+                    self.stop_child_exact(generation);
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        let keep_new = {
             let mut inner = self.lock();
-            inner.child = Some(child);
-            inner.child_generation = generation;
-            inner.job = job;
+            if inner.generation == generation && !inner.stopping && inner.target.is_some() {
+                inner.kill_switch = new_guard;
+                inner.kill_switch_generation = generation;
+                true
+            } else {
+                false
+            }
+        };
+        if !keep_new {
+            self.stop_child_exact(generation);
+            self.clear_kill_switch(Some(generation));
+            return Err(Error::Cancelled);
         }
 
-        // Probe through the same pinned host (same IP) the engine
-        // uses, so the reported public IP is the session's real exit
-        // IP and a dead pinned server is actually detected.
         let public_ip = match self.runtime.block_on(probe_public_ip(&resolved, &creds)) {
             Ok(public_ip) => public_ip,
             Err(error) => {
@@ -763,38 +838,23 @@ impl Helper {
                 return Err(error);
             }
         };
+
         let mut inner = self.lock();
         if inner.generation != generation || inner.stopping || inner.target.is_none() {
             drop(inner);
             self.stop_child_exact(generation);
-            return Err(Error::Helper("connection superseded".into()));
+            return Err(Error::Cancelled);
         }
-        // First success pins the host for the whole session and drops
-        // every establishment fallback: reconnects and watchdog probes
-        // use this exact hostname + IP, never another host.
         if let Some(target) = inner.target.as_mut() {
+            let hostname = resolved.hostname.clone();
             target.pinned = Some(resolved);
             target.hostnames = vec![hostname];
         }
+        helper_log("connected: proxy probe succeeded");
         inner.state = ConnectionState::Connected { public_ip };
         Ok(())
     }
 
-    /// Supervisor + watchdog for one session generation.
-    ///
-    /// Two independent death signals, because each alone misses a
-    /// real failure mode:
-    /// - the sing-box process exits (checked every 250ms);
-    /// - the process lives but the proxy path is dead — server
-    ///   dropped the session, network changed, host stopped
-    ///   answering. Only the periodic probe through the pinned host
-    ///   sees this; without it the UI showed a fake "Connected"
-    ///   forever (the beta.6 bug).
-    ///
-    /// A successful probe with a new public IP only updates the
-    /// displayed IP. A declared loss reconnects to the same pinned
-    /// host with bounded backoff. Manual disconnect bumps the
-    /// generation and this thread exits without reconnecting.
     fn spawn_supervisor(&self, generation: u64) {
         let helper = self.clone();
         std::thread::spawn(move || {
@@ -826,10 +886,6 @@ impl Helper {
                     return;
                 }
                 if !child_alive {
-                    // Engine died. The kill switch (when enabled)
-                    // keeps traffic blocked while we reconnect to the
-                    // same pinned host; without it this window can
-                    // leak, which the UI and README state plainly.
                     if !helper.reconnect(generation, &mut watchdog, "the tunnel engine stopped") {
                         return;
                     }
@@ -839,8 +895,6 @@ impl Helper {
                 if !state.is_connected() || Instant::now() < next_probe {
                     continue;
                 }
-                // Watchdog probe through the pinned host. One small
-                // new CONNECT; the tunnel and open flows are untouched.
                 let probe_target = {
                     let inner = helper.lock();
                     inner.target.as_ref().and_then(|target| {
@@ -864,9 +918,6 @@ impl Helper {
                         if watchdog.on_probe_success(public_ip.as_deref())
                             == (ProbeOutcome::Healthy { ip_changed: true })
                         {
-                            // Server-side IP rotation: refresh the
-                            // displayed IP only — no restart, no host
-                            // change, open connections untouched.
                             let mut inner = helper.lock();
                             if inner.generation == generation && !inner.stopping {
                                 let state = inner.state.clone();
@@ -896,11 +947,6 @@ impl Helper {
         });
     }
 
-    /// Reconnects to the same pinned host with bounded backoff.
-    /// Returns true when reconnected (supervisor keeps watching),
-    /// false when superseded/manually disconnected or the bounded
-    /// attempt budget ran out (state is then an honest `Failed`,
-    /// never a fake `Connected`).
     fn reconnect(&self, generation: u64, watchdog: &mut Watchdog, reason: &str) -> bool {
         {
             let mut inner = self.lock();
@@ -920,23 +966,26 @@ impl Helper {
         self.stop_child_exact(generation);
         loop {
             let Some(backoff) = watchdog.register_reconnect_attempt() else {
-                if self.is_current(generation) {
-                    let mut inner = self.lock();
-                    inner.state = ConnectionState::Failed {
-                        message: format!(
-                            "connection lost ({reason}); reconnecting to the same server failed after {} attempts — press connect to try again",
-                            crate::watchdog::MAX_RECONNECT_ATTEMPTS
-                        ),
-                    };
-                }
-                self.stop_child_exact(generation);
+                self.fail_session(generation, &format!(
+                    "connection lost ({reason}); automatic reconnect failed after {} attempts — press connect to try again",
+                    crate::watchdog::MAX_RECONNECT_ATTEMPTS
+                ));
+                watchdog.disarm();
                 return false;
             };
             if !self.sleep_while_current(generation, backoff) {
                 watchdog.disarm();
                 return false;
             }
-            match self.launch_and_probe(generation) {
+            let resolved = {
+                let inner = self.lock();
+                inner.target.as_ref().and_then(|t| t.pinned.clone())
+            };
+            let Some(resolved) = resolved else {
+                watchdog.disarm();
+                return false;
+            };
+            match self.launch_and_probe(generation, resolved) {
                 Ok(()) => {
                     let public_ip = match &self.lock().state {
                         ConnectionState::Connected { public_ip } => public_ip.clone(),
@@ -952,17 +1001,126 @@ impl Helper {
                     }
                     self.stop_child_exact(generation);
                     if error.is_fatal() {
-                        let mut inner = self.lock();
-                        inner.state = ConnectionState::Failed {
-                            message: redact_line(&error.to_string(), &[]),
-                        };
+                        let message = redact_line(&error.to_string(), &[]);
+                        self.fail_session(generation, &message);
+                        watchdog.disarm();
                         return false;
                     }
-                    // State stays Reconnecting while attempts remain:
-                    // the UI shows the spinner, not a fake Connected.
                 }
             }
         }
+    }
+
+    fn fail_session(&self, generation: u64, message: &str) {
+        self.stop_child_exact(generation);
+        self.clear_kill_switch(Some(generation));
+        {
+            let mut inner = self.lock();
+            if inner.generation == generation && !inner.stopping {
+                inner.state = ConnectionState::Failed {
+                    message: redact_line(message, &[]),
+                };
+                inner.target = None;
+            }
+        }
+        crate::platform::flush_dns();
+    }
+}
+
+fn run_engine_check(engine_exe: &Path, config_path: &Path) -> Result<()> {
+    let mut command = Command::new(engine_exe);
+    command
+        .arg("check")
+        .arg("-c")
+        .arg(config_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    crate::platform::hide_console(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|e| Error::io("run sing-box check", e))?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                let mut stderr = String::new();
+                let mut stdout = String::new();
+                if let Some(mut pipe) = child.stderr.take() {
+                    let _ = pipe.read_to_string(&mut stderr);
+                }
+                if let Some(mut pipe) = child.stdout.take() {
+                    let _ = pipe.read_to_string(&mut stdout);
+                }
+                if status.success() {
+                    return Ok(());
+                }
+                let detail = format!("{stderr} {stdout}");
+                let detail = redact_line(detail.trim(), &[]);
+                return Err(Error::Fatal(format!(
+                    "sing-box config check failed: {detail}"
+                )));
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    kill_child_now(&mut child);
+                    return Err(Error::Fatal("sing-box config check timed out".into()));
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            Err(error) => {
+                kill_child_now(&mut child);
+                return Err(Error::io("wait for sing-box check", error));
+            }
+        }
+    }
+}
+
+fn kill_child_now(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn strip_ansi(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                for next in chars.by_ref() {
+                    if next.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+fn log_tail(log_path: &Path, max_lines: usize, creds: &ProxyCreds) -> String {
+    let Ok(text) = std::fs::read_to_string(log_path) else {
+        return String::new();
+    };
+    let mut lines: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .rev()
+        .take(max_lines)
+        .map(|l| {
+            let clean = redact_line(l, &[creds.password.as_str(), &creds.username]);
+            clean.chars().take(220).collect::<String>()
+        })
+        .collect();
+    lines.reverse();
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", lines.join(" | "))
     }
 }
 
@@ -983,14 +1141,15 @@ fn unique_suffix() -> u64 {
     hasher.finish()
 }
 
-/// Serves helper IPC until shutdown. Platform code owns the pipe.
-pub fn run_helper(pipe_name: &str) -> Result<()> {
+/// Serves helper IPC until shutdown or parent-process exit.
+pub fn run_helper(pipe_name: &str, parent_pid: u32) -> Result<()> {
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
         .enable_all()
         .build()
         .map_err(|e| Error::io("build helper runtime", e))?;
     let helper = Helper::new(runtime.handle().clone());
-    crate::platform::serve_helper_pipe(pipe_name, &helper)
+    crate::platform::serve_helper_pipe(pipe_name, &helper, parent_pid)
 }
 
 /// Writes one IPC request and reads one response over an open stream.
@@ -1016,4 +1175,60 @@ pub fn exchange<S: Read + Write>(
         return Err(Error::Helper("helper closed the pipe".into()));
     }
     serde_json::from_str(&response_line).map_err(|e| Error::json("parse helper response", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ansi_codes_are_stripped() {
+        assert_eq!(
+            strip_ansi("\u{1b}[31mFATAL\u{1b}[0m start service failed"),
+            "FATAL start service failed"
+        );
+    }
+
+    #[test]
+    fn log_tail_redacts_and_limits() {
+        let dir = std::env::temp_dir().join(format!("windbro-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok();
+        let path = dir.join("engine.log");
+        std::fs::write(
+            &path,
+            "line one password=supersecret\n\nERROR failure with supersecret and proxyuser\n",
+        )
+        .ok();
+        let creds = ProxyCreds {
+            username: "proxyuser".into(),
+            password: zeroize::Zeroizing::new("supersecret".into()),
+        };
+        let tail = log_tail(&path, 1, &creds);
+        assert!(tail.contains("ERROR failure"), "{tail}");
+        assert!(!tail.contains("supersecret"), "{tail}");
+        assert!(!tail.contains("proxyuser"), "{tail}");
+        assert!(!tail.contains("line one"), "{tail}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cancelled_connect_does_not_touch_engine() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let helper = Helper::new(runtime.handle().clone());
+        assert_eq!(helper.status().state, ConnectionState::Disconnected);
+        let bad = HelperRequest::Connect {
+            hostnames: Vec::new(),
+            creds: ProxyCreds {
+                username: "u".into(),
+                password: zeroize::Zeroizing::new("p".into()),
+            },
+            allow_lan: true,
+            kill_switch: true,
+            label: "test".into(),
+        };
+        assert!(matches!(helper.handle(bad), HelperResponse::Error { .. }));
+        assert_eq!(helper.status().state, ConnectionState::Disconnected);
+    }
 }

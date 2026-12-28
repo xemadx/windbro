@@ -1,5 +1,80 @@
 # Changelog
 
+## 2.0.0-beta.8 — full lifecycle rewrite, real slider captcha, clean UI
+
+Fixes from real-world testing of beta.7 (login/captcha traps, connect never
+succeeding, UI freeze on ping/status, toggle unable to disconnect, and
+internet staying blocked after disconnect):
+
+- **Tunnel engine actually connects now.** sing-box writes logs to
+  `log.output` (`engine.log`), not stdout, and at `warn` level never prints
+  `"sing-box started"`. beta.7 waited 20s per host for that string on
+  stdout, killed healthy engines four times in a row, and reported failure.
+  beta.8 verifies readiness from the live process + real `Badban` TUN
+  interface, checks `is_current` during startup, logs stderr/stdout to null
+  (logs go to the file), and surfaces the redacted log tail on failure.
+- **Connect is non-blocking and cancelable; Disconnect always wins.**
+  Helper `Connect` now runs on a background generation-guarded worker and
+  answers IPC immediately with `Connecting`. Named pipe uses unlimited
+  instances with a thread per connection and overlapped IO read/write
+  deadlines on both client and server. The UI never holds `helper` mutex
+  across pipe IO; status polls are sequential with a 2.5s timeout, so pipe
+  stalls cannot pile up threads and freeze ping or the window.
+- **Disconnect / Exit cannot strand internet.** `disconnect` bumps
+  `connect_epoch` before taking `action_lock`, so an older in-flight
+  connect can never be sent after a manual disconnect. If a helper fails
+  to answer Disconnect in 4s (or Shutdown on exit), its process is
+  terminated — Windows closes its Job Object (killing sing-box) and its
+  dynamic WFP session (removing kill-switch filters). DNS cache is flushed.
+- **Kill switch no longer blocks your own browsing or locks PC on error.**
+  Old WFP filters at `ALE_AUTH_CONNECT` permitted only Badban and sing-box,
+  blocking every other app's connect — even into the TUN adapter — and
+  stayed active on `Failed`. New filters explicitly permit TUN-interface
+  traffic (`FWPM_CONDITION_INTERFACE_INDEX` for the live TUN index), engine
+  and UI, loopback, DHCP and optional LAN, blocking only non-tunnel bypass.
+  They are installed only once TUN exists and removed on disconnect,
+  failed connect, reconnect-budget exhaustion and exit.
+- **Helper lifetime bound to UI + explicit Exit everywhere.** Helper
+  receives `--parent <ui_pid>` and exits cleanly (tunnel + kill switch
+  removed) within ~0.5s if the UI closes, crashes or is killed in Task
+  Manager, plus exits after 90s idle when disconnected. Window `X` now
+  closes the app cleanly instead of hiding forever; an `Exit` button is
+  always in the top bar, and the tray menu has Show, Disconnect and Full
+  Exit.
+- **Real slider captcha and forward-moving login flow.** Added a native
+  `input[type=range]` slider (LTR-aligned with piece `left`) with track
+  fill and knob that auto-submits on release, plus dragging the piece
+  itself with grab-offset math and a full-window drag shield (leaving the
+  image no longer drops the drag or jumps the piece). Trail keeps a
+  sliding window of the last 50 `(x, y)` pairs of equal length. Failed
+  puzzles **stay on the captcha step** and load a fresh captcha in place
+  instead of bouncing back to page 1. 2FA error codes `1340`/`1341` show
+  the 2FA field without losing credentials; `two_factor` is also sent with
+  captcha solutions like the official extension. Once a session is
+  created, the app moves to the main screen immediately (server list
+  loads in background with retry — no false bounce back to login).
+  Also fixed `errorDescription` from Windscribe being dropped, and
+  session hashes longer than 512 bytes being rejected from local storage.
+- **Cleaner UI and calmer server list.** Replaced the large sliding toggle
+  with a clean circular power button and status chip, free servers sorted
+  before PRO on free accounts, clicking a row selects instead of
+  immediately launching UAC/connect (explicit `Connect` button on selected
+  row), settings moved to a modal sheet so the server list never gets
+  squished, scary SmartScreen footer removed, friendly Persian error text
+  for common failures, and a cleaner demo captcha image.
+- **Startup diagnostics and CI runtime smoke.** Engine stderr is captured
+  (ANSI-stripped, redacted) and shown on early exit instead of an opaque
+  `exit code: 1`, and a redacted `helper.log` is written and included in
+  diagnostics export. CI now runs the real sing-box binary (`run`, not just
+  `check`) against the shipped config shape and asserts the TUN adapter is
+  created and the process stays alive.
+- **DNS and installer polish.** DNS hijack restricted to UDP port 53 (TCP
+  53 rejected so non-DNS streams no longer spam `bad header bits`
+  unpack errors); NCSI/proxy domains resolve through a direct DNS server
+  (`dns-direct`, `detour: direct`) so Windows connectivity check works even
+  when proxy DNS is slow. Installer stops running old `Badban.exe` /
+  `sing-box.exe` before overwriting files on upgrade.
+
 ## 2.0.0-beta.7 — connection watchdog, pinned host, honest status
 
 - **No more fake "Connected".** beta.6 only checked that the sing-box

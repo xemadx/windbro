@@ -57,6 +57,9 @@ pub enum Error {
         #[source]
         source: serde_json::Error,
     },
+    /// The user cancelled or superseded an in-flight operation.
+    #[error("operation cancelled")]
+    Cancelled,
 }
 
 impl Error {
@@ -64,6 +67,29 @@ impl Error {
     #[must_use]
     pub const fn is_fatal(&self) -> bool {
         matches!(self, Self::Fatal(_))
+    }
+
+    /// Whether the user cancelled or a newer action superseded this one.
+    #[must_use]
+    pub const fn is_cancelled(&self) -> bool {
+        matches!(self, Self::Cancelled)
+    }
+
+    /// Windscribe API numeric/string error code, when this is an API error.
+    #[must_use]
+    pub fn api_code(&self) -> Option<&str> {
+        match self {
+            Self::Api { code, .. } => code.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// Whether Windscribe asked for a two-factor code or rejected one.
+    /// Codes 1340 (2FA required) and 1341 (2FA wrong) match the official
+    /// Windscribe extension's login flow.
+    #[must_use]
+    pub fn is_two_factor_required(&self) -> bool {
+        matches!(self.api_code(), Some("1340" | "1341"))
     }
 
     /// Builds an I/O error with context.

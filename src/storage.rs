@@ -112,7 +112,7 @@ impl AppPaths {
         }
         let plain = crate::platform::unprotect_secret(&protected).ok()?;
         let text = String::from_utf8(plain).ok()?;
-        if text.is_empty() || text.len() > 512 {
+        if text.is_empty() || text.len() > 4096 || !text.bytes().all(|b| (33..=126).contains(&b)) {
             return None;
         }
         Some(Zeroizing::new(text))

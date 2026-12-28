@@ -18,18 +18,20 @@ use std::process::Child;
 use std::ptr;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
-    INVALID_HANDLE_VALUE, LocalFree,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+    ERROR_OPERATION_ABORTED, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
+    INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows_sys::Win32::NetworkManagement::WindowsFilteringPlatform::{
     FWP_ACTION_BLOCK, FWP_ACTION_PERMIT, FWP_BYTE_BLOB, FWP_BYTE_BLOB_TYPE, FWP_CONDITION_VALUE0,
-    FWP_MATCH_EQUAL, FWP_UINT8, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK, FWP_V6_ADDR_AND_MASK,
-    FWP_V6_ADDR_MASK, FWP_VALUE0, FWPM_CONDITION_ALE_APP_ID, FWPM_CONDITION_IP_REMOTE_ADDRESS,
-    FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0, FWPM_LAYER_ALE_AUTH_CONNECT_V4,
-    FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0, FWPM_SUBLAYER0, FwpmEngineClose0,
-    FwpmEngineOpen0, FwpmFilterAdd0, FwpmFreeMemory0, FwpmGetAppIdFromFileName0, FwpmSubLayerAdd0,
-    FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
+    FWP_MATCH_EQUAL, FWP_UINT8, FWP_UINT16, FWP_UINT32, FWP_V4_ADDR_AND_MASK, FWP_V4_ADDR_MASK,
+    FWP_V6_ADDR_AND_MASK, FWP_V6_ADDR_MASK, FWP_VALUE0, FWPM_CONDITION_ALE_APP_ID,
+    FWPM_CONDITION_INTERFACE_INDEX, FWPM_CONDITION_IP_PROTOCOL, FWPM_CONDITION_IP_REMOTE_ADDRESS,
+    FWPM_CONDITION_IP_REMOTE_PORT, FWPM_DISPLAY_DATA0, FWPM_FILTER_CONDITION0, FWPM_FILTER0,
+    FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6, FWPM_SESSION0, FWPM_SUBLAYER0,
+    FwpmEngineClose0, FwpmEngineOpen0, FwpmFilterAdd0, FwpmFreeMemory0, FwpmGetAppIdFromFileName0,
+    FwpmSubLayerAdd0, FwpmTransactionAbort0, FwpmTransactionBegin0, FwpmTransactionCommit0,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -42,8 +44,10 @@ use windows_sys::Win32::Security::{
     TOKEN_USER, TokenElevation, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+    CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    ReadFile, WriteFile,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
@@ -51,11 +55,13 @@ use windows_sys::Win32::System::JobObjects::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
-    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+    PIPE_WAIT, WaitNamedPipeW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
-    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    CreateEventW, CreateMutexW, GetCurrentProcess, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, TerminateProcess,
+    WaitForSingleObject,
 };
 use windows_sys::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -104,6 +110,42 @@ pub fn tun_counters() -> Option<(u64, u64)> {
     )
 }
 
+/// TUN interface index (LUID index), used by the kill switch to permit
+/// traffic entering the tunnel while blocking non-tunnel traffic.
+#[must_use]
+pub fn tun_interface_index() -> Option<u32> {
+    let mut table: *mut MIB_IF_TABLE2 = ptr::null_mut();
+    // SAFETY: table is an out-param freed with FreeMibTable below.
+    let status = unsafe { GetIfTable2(&raw mut table) };
+    if status != 0 || table.is_null() {
+        return None;
+    }
+    // SAFETY: GetIfTable2 succeeded.
+    let rows = unsafe {
+        let count = usize::try_from((*table).NumEntries).unwrap_or(0);
+        std::slice::from_raw_parts((*table).Table.as_ptr(), count)
+    };
+    let mut found: Option<u32> = None;
+    for row in rows {
+        let end = row
+            .Alias
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(row.Alias.len());
+        let alias = String::from_utf16_lossy(&row.Alias[..end]);
+        if alias == crate::traffic::TUN_INTERFACE_NAME {
+            found = Some(row.InterfaceIndex);
+            break;
+        }
+        if found.is_none() && alias.starts_with(crate::traffic::TUN_INTERFACE_NAME) {
+            found = Some(row.InterfaceIndex);
+        }
+    }
+    // SAFETY: table came from GetIfTable2 and is freed exactly once.
+    unsafe { FreeMibTable(table.cast()) };
+    found
+}
+
 const GENERIC_READ: u32 = 0x8000_0000;
 const GENERIC_WRITE: u32 = 0x4000_0000;
 const RPC_C_AUTHN_DEFAULT: u32 = 0xffff_ffff;
@@ -127,8 +169,11 @@ fn last_error(context: &str) -> Error {
 /// Owned Win32 handle, closed on drop.
 struct OwnedHandle(HANDLE);
 
-// SAFETY: access is synchronized by the wrappers that hold the handle.
+// SAFETY: Win32 kernel handles may be used from multiple threads; closing is
+// serialized by ownership (OwnedHandle is only closed on its final drop).
 unsafe impl Send for OwnedHandle {}
+// SAFETY: shared references never close or mutate ownership of the handle.
+unsafe impl Sync for OwnedHandle {}
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -503,10 +548,56 @@ impl Drop for AppId {
     }
 }
 
+const fn tun_index_condition(index: u32) -> FWPM_FILTER_CONDITION0 {
+    let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
+    value.r#type = FWP_UINT32;
+    value.Anonymous.uint32 = index;
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: FWPM_CONDITION_INTERFACE_INDEX,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: value,
+    }
+}
+
+const fn protocol_condition(protocol: u8) -> FWPM_FILTER_CONDITION0 {
+    let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
+    value.r#type = FWP_UINT8;
+    value.Anonymous.uint8 = protocol;
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: FWPM_CONDITION_IP_PROTOCOL,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: value,
+    }
+}
+
+const fn remote_port_condition(port: u16) -> FWPM_FILTER_CONDITION0 {
+    let mut value: FWP_CONDITION_VALUE0 = unsafe { std::mem::zeroed() };
+    value.r#type = FWP_UINT16;
+    value.Anonymous.uint16 = port;
+    FWPM_FILTER_CONDITION0 {
+        fieldKey: FWPM_CONDITION_IP_REMOTE_PORT,
+        matchType: FWP_MATCH_EQUAL,
+        conditionValue: value,
+    }
+}
+
 impl KillSwitchGuard {
-    /// Applies kill-switch filters: permit WindBro + sing-box, permit
-    /// loopback (and LAN when enabled), block everything else outbound.
-    pub fn apply(engine_path: &Path, app_path: &Path, allow_lan: bool) -> Result<Option<Self>> {
+    /// Applies kill-switch filters on `ALE_AUTH_CONNECT` that ALLOW traffic
+    /// entering the TUN adapter (`tun_index`), WindBro and sing-box itself,
+    /// loopback, DHCP and (optionally) LAN — and BLOCK only traffic that
+    /// would bypass the tunnel.
+    ///
+    /// The previous version blocked *all* outbound connects except Badban
+    /// and sing-box without permitting TUN-bound flows, so browsers could
+    /// never reach the tunnel and the whole PC lost internet. It also stayed
+    /// installed after a failed connect. Now it is installed only once the
+    /// TUN adapter exists and is removed on disconnect, failure and exit.
+    pub fn apply(
+        engine_path: &Path,
+        app_path: &Path,
+        tun_index: u32,
+        allow_lan: bool,
+    ) -> Result<Option<Self>> {
         let mut session_name = wide("WindBro");
         let session = FWPM_SESSION0 {
             sessionKey: GUID::from_u128(0),
@@ -535,11 +626,17 @@ impl KillSwitchGuard {
             )));
         }
         let guard = Self { engine };
-        guard.install_filters(engine_path, app_path, allow_lan)?;
+        guard.install_filters(engine_path, app_path, tun_index, allow_lan)?;
         Ok(Some(guard))
     }
 
-    fn install_filters(&self, engine_path: &Path, app_path: &Path, allow_lan: bool) -> Result<()> {
+    fn install_filters(
+        &self,
+        engine_path: &Path,
+        app_path: &Path,
+        tun_index: u32,
+        allow_lan: bool,
+    ) -> Result<()> {
         // SAFETY: engine handle is open.
         let status = unsafe { FwpmTransactionBegin0(self.engine, 0) };
         if status != 0 {
@@ -547,7 +644,7 @@ impl KillSwitchGuard {
                 "kill switch transaction failed (WFP error {status})"
             )));
         }
-        let outcome = self.install_filters_inner(engine_path, app_path, allow_lan);
+        let outcome = self.install_filters_inner(engine_path, app_path, tun_index, allow_lan);
         // SAFETY: a transaction is active on this engine session.
         let status = unsafe {
             if outcome.is_ok() {
@@ -568,6 +665,7 @@ impl KillSwitchGuard {
         &self,
         engine_path: &Path,
         app_path: &Path,
+        tun_index: u32,
         allow_lan: bool,
     ) -> Result<()> {
         let mut sublayer_name = wide(SUBLAYER_NAME);
@@ -605,6 +703,17 @@ impl KillSwitchGuard {
                     &format!("WindBro permit {label}"),
                 )?;
             }
+            // Traffic going into the TUN adapter must ALWAYS be allowed,
+            // otherwise browsers/apps cannot reach the tunnel itself.
+            let mut tun_conditions = [tun_index_condition(tun_index)];
+            add_filter(
+                self.engine,
+                layer,
+                14,
+                FWP_ACTION_PERMIT,
+                &mut tun_conditions,
+                "WindBro permit TUN interface",
+            )?;
             if is_v4 {
                 let mut loopback = FWP_V4_ADDR_AND_MASK {
                     addr: 0x7f00_0000,
@@ -618,6 +727,16 @@ impl KillSwitchGuard {
                     FWP_ACTION_PERMIT,
                     &mut conditions,
                     "WindBro permit loopback",
+                )?;
+                // DHCP renewals (UDP to port 67) so Wi-Fi never drops.
+                let mut dhcp = [protocol_condition(17), remote_port_condition(67)];
+                add_filter(
+                    self.engine,
+                    layer,
+                    13,
+                    FWP_ACTION_PERMIT,
+                    &mut dhcp,
+                    "WindBro permit DHCPv4",
                 )?;
                 if allow_lan {
                     for (addr, mask_bits, label) in [
@@ -669,7 +788,7 @@ impl KillSwitchGuard {
                 1,
                 FWP_ACTION_BLOCK,
                 &mut [],
-                "WindBro kill switch block",
+                "WindBro kill switch block bypass",
             )?;
         }
         Ok(())
@@ -692,58 +811,166 @@ fn random_pipe_name() -> String {
     format!("WindBro.Helper.{}", hex::encode(&digest[..12]))
 }
 
-fn read_line(handle: HANDLE) -> Result<Vec<u8>> {
+fn remaining_millis(deadline: Instant) -> Result<u32> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(Error::Helper("helper pipe timed out".into()));
+    }
+    let ms = remaining.as_millis().clamp(1, 60_000);
+    Ok(u32::try_from(ms).unwrap_or(1))
+}
+
+fn read_once(handle: HANDLE, buf: &mut [u8], timeout_ms: u32) -> Result<usize> {
+    // SAFETY: manual-reset event, no security attributes, no name.
+    let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    if event.is_null() {
+        return Err(last_error("create pipe read event"));
+    }
+    let event = OwnedHandle(event);
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.hEvent = event.0;
+    let len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+    let mut immediate: u32 = 0;
+    // SAFETY: handle is overlapped; ov and buf stay alive until completion.
+    let ok = unsafe { ReadFile(handle, buf.as_mut_ptr(), len, &mut immediate, &mut ov) };
+    if ok != 0 {
+        let mut transferred: u32 = immediate;
+        if unsafe { GetOverlappedResult(handle, &ov, &mut transferred, 0) } == 0 {
+            return Err(last_error("read sync result"));
+        }
+        return Ok(transferred as usize);
+    }
+    // SAFETY: GetLastError has no preconditions.
+    let code = unsafe { GetLastError() };
+    if code != ERROR_IO_PENDING {
+        if code == ERROR_BROKEN_PIPE || code == ERROR_OPERATION_ABORTED {
+            return Ok(0);
+        }
+        return Err(last_error("read from helper pipe"));
+    }
+    // SAFETY: ov and buf remain valid until the operation finishes or is cancelled.
+    let wait = unsafe { WaitForSingleObject(event.0, timeout_ms) };
+    if wait != WAIT_OBJECT_0 {
+        unsafe { CancelIoEx(handle, &ov) };
+        let mut transferred: u32 = 0;
+        // Wait for cancellation so the stack buffer is never used after return.
+        unsafe { GetOverlappedResult(handle, &ov, &mut transferred, 1) };
+        return Err(Error::Helper("helper pipe read timed out".into()));
+    }
+    let mut transferred: u32 = 0;
+    // SAFETY: event was signaled, so the operation is complete.
+    let got = unsafe { GetOverlappedResult(handle, &ov, &mut transferred, 0) };
+    if got == 0 {
+        // SAFETY: read error code after failed GetOverlappedResult.
+        let err = unsafe { GetLastError() };
+        if err == ERROR_BROKEN_PIPE || err == ERROR_OPERATION_ABORTED {
+            return Ok(0);
+        }
+        return Err(last_error("read from helper pipe result"));
+    }
+    Ok(transferred as usize)
+}
+
+fn write_all_timed(handle: HANDLE, mut bytes: &[u8], deadline: Instant) -> Result<()> {
+    while !bytes.is_empty() {
+        let timeout_ms = remaining_millis(deadline)?;
+        let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+        if event.is_null() {
+            return Err(last_error("create pipe write event"));
+        }
+        let event = OwnedHandle(event);
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        ov.hEvent = event.0;
+        let len = u32::try_from(bytes.len()).unwrap_or(64 * 1024);
+        let mut immediate: u32 = 0;
+        let ok = unsafe { WriteFile(handle, bytes.as_ptr(), len, &mut immediate, &mut ov) };
+        let written = if ok != 0 {
+            let mut transferred: u32 = immediate;
+            if unsafe { GetOverlappedResult(handle, &ov, &mut transferred, 0) } == 0 {
+                return Err(last_error("write sync result"));
+            }
+            transferred
+        } else {
+            let code = unsafe { GetLastError() };
+            if code != ERROR_IO_PENDING {
+                return Err(last_error("write to helper pipe"));
+            }
+            let wait = unsafe { WaitForSingleObject(event.0, timeout_ms) };
+            if wait != WAIT_OBJECT_0 {
+                unsafe { CancelIoEx(handle, &ov) };
+                let mut t: u32 = 0;
+                unsafe { GetOverlappedResult(handle, &ov, &mut t, 1) };
+                return Err(Error::Helper("helper pipe write timed out".into()));
+            }
+            let mut transferred: u32 = 0;
+            if unsafe { GetOverlappedResult(handle, &ov, &mut transferred, 0) } == 0 {
+                return Err(last_error("helper pipe write result"));
+            }
+            transferred
+        };
+        if written == 0 {
+            return Err(Error::Helper("helper pipe closed during write".into()));
+        }
+        bytes = &bytes[written as usize..];
+    }
+    Ok(())
+}
+
+fn read_line_timed(handle: HANDLE, deadline: Instant) -> Result<Vec<u8>> {
     let mut buffer = Vec::with_capacity(4096);
     let mut chunk = [0_u8; 4096];
     loop {
-        let mut read: u32 = 0;
-        // SAFETY: chunk is a valid writable buffer; read is an out-param.
-        let ok = unsafe {
-            ReadFile(
-                handle,
-                chunk.as_mut_ptr(),
-                u32::try_from(chunk.len()).unwrap_or(0),
-                &mut read,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(last_error("read from helper pipe"));
-        }
+        let timeout_ms = remaining_millis(deadline)?;
+        let read = read_once(handle, &mut chunk, timeout_ms)?;
         if read == 0 {
+            if buffer.is_empty() {
+                return Err(Error::Helper("helper pipe closed before response".into()));
+            }
             break;
         }
-        buffer.extend_from_slice(&chunk[..read as usize]);
+        buffer.extend_from_slice(&chunk[..read]);
         if buffer.len() > MAX_IPC_BYTES {
             return Err(Error::Helper("helper message is too large".into()));
         }
-        if buffer.contains(&b'\n') {
+        if let Some(pos) = buffer.iter().position(|b| *b == b'\n') {
+            buffer.truncate(pos + 1);
             break;
         }
     }
     Ok(buffer)
 }
 
-fn write_all(handle: HANDLE, bytes: &[u8]) -> Result<()> {
-    let mut offset = 0_usize;
-    while offset < bytes.len() {
-        let mut written: u32 = 0;
-        // SAFETY: bytes[offset..] is a valid readable buffer.
-        let ok = unsafe {
-            WriteFile(
-                handle,
-                bytes[offset..].as_ptr(),
-                u32::try_from(bytes.len() - offset).unwrap_or(0),
-                &mut written,
+fn open_client_pipe(path: &[u16], deadline: Instant) -> Result<OwnedHandle> {
+    loop {
+        let timeout_ms = remaining_millis(deadline)?.min(1000);
+        // SAFETY: path is NUL-terminated.
+        unsafe { WaitNamedPipeW(path.as_ptr(), timeout_ms) };
+        // SAFETY: opening the client end with overlapped IO for timeouts.
+        let handle = unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_NONE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED,
                 ptr::null_mut(),
             )
         };
-        if ok == 0 || written == 0 {
-            return Err(last_error("write to helper pipe"));
+        if handle != INVALID_HANDLE_VALUE {
+            return Ok(OwnedHandle(handle));
         }
-        offset += written as usize;
+        // SAFETY: error code right after CreateFileW.
+        let code = unsafe { GetLastError() };
+        // 2 = not found, 231 = pipe busy, 536 = pipe connecting: retry.
+        if code != ERROR_FILE_NOT_FOUND && code != ERROR_PIPE_BUSY && code != 536 {
+            return Err(last_error("open helper pipe"));
+        }
+        if Instant::now() >= deadline {
+            return Err(Error::Helper("connect to helper pipe timed out".into()));
+        }
+        std::thread::sleep(Duration::from_millis(50));
     }
-    Ok(())
 }
 
 /// Validates that the pipe client is this same WindBro executable.
@@ -780,8 +1007,99 @@ fn validate_pipe_client(pipe: HANDLE) -> Result<()> {
     Ok(())
 }
 
+fn serve_one_client(pipe: HANDLE, helper: &Helper) -> Result<()> {
+    let io_deadline = Instant::now() + Duration::from_secs(15);
+    validate_pipe_client(pipe)?;
+    let request_bytes = read_line_timed(pipe, io_deadline)?;
+    let request: HelperRequest = serde_json::from_slice(&request_bytes)
+        .map_err(|e| Error::Helper(format!("invalid helper request: {e}")))?;
+    let response = helper.handle(request);
+    let mut response_bytes = serde_json::to_vec(&response)
+        .map_err(|e| Error::Helper(format!("encode helper response: {e}")))?;
+    response_bytes.push(b'\n');
+    write_all_timed(pipe, &response_bytes, io_deadline)
+}
+
+/// Waits up to 1s for one pipe client on an overlapped pipe instance.
+/// Returns `Ok(true)` when connected, `Ok(false)` on timeout/cancel.
+fn accept_pipe(pipe: HANDLE) -> Result<bool> {
+    let event = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+    if event.is_null() {
+        return Err(last_error("create accept event"));
+    }
+    let event = OwnedHandle(event);
+    let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+    ov.hEvent = event.0;
+    let ok = unsafe { ConnectNamedPipe(pipe, &mut ov) };
+    if ok != 0 {
+        return Ok(true);
+    }
+    let code = unsafe { GetLastError() };
+    if code == ERROR_PIPE_CONNECTED {
+        return Ok(true);
+    }
+    if code != ERROR_IO_PENDING {
+        return Err(last_error("wait for helper pipe client"));
+    }
+    let wait = unsafe { WaitForSingleObject(event.0, 1000) };
+    if wait != WAIT_OBJECT_0 {
+        unsafe { CancelIoEx(pipe, &ov) };
+        let mut transferred: u32 = 0;
+        unsafe { GetOverlappedResult(pipe, &ov, &mut transferred, 1) };
+        return Ok(false);
+    }
+    let mut transferred: u32 = 0;
+    if unsafe { GetOverlappedResult(pipe, &ov, &mut transferred, 0) } == 0 {
+        return Err(last_error("accept helper pipe result"));
+    }
+    Ok(true)
+}
+
+/// Spawns the parent-process + idle watchdog. If the UI is closed, crashed
+/// or killed from Task Manager, the helper disconnects the tunnel, drops the
+/// kill switch and exits instead of leaving a headless VPN behind.
+fn spawn_lifetime_watchdog(helper: Helper, parent_pid: u32) {
+    std::thread::spawn(move || {
+        // SYNCHRONIZE right (0x0010_0000) lets us wait on process exit.
+        let parent_handle = if parent_pid != 0 {
+            let raw = unsafe { OpenProcess(0x0010_0000, 0, parent_pid) };
+            if raw.is_null() {
+                None
+            } else {
+                Some(OwnedHandle(raw))
+            }
+        } else {
+            None
+        };
+        loop {
+            let parent_gone = parent_handle.as_ref().map_or_else(
+                || {
+                    std::thread::sleep(Duration::from_millis(500));
+                    false
+                },
+                |handle| {
+                    let wr = unsafe { WaitForSingleObject(handle.0, 500) };
+                    wr == WAIT_OBJECT_0
+                },
+            );
+            if parent_gone {
+                helper.disconnect();
+                super::request_helper_exit();
+                std::process::exit(0);
+            }
+            if helper.should_idle_exit() {
+                helper.disconnect();
+                super::request_helper_exit();
+                std::process::exit(0);
+            }
+        }
+    });
+}
+
 /// Serves helper IPC on a named pipe until shutdown is requested.
-pub fn serve_helper_pipe(pipe_name: &str, helper: &Helper) -> Result<()> {
+/// Each connection is handled on its own thread so a slow request never
+/// blocks `Status` or `Disconnect`.
+pub fn serve_helper_pipe(pipe_name: &str, helper: &Helper, parent_pid: u32) -> Result<()> {
     let sid = current_user_sid()?;
     // SYSTEM + Administrators full, the interactive user read/write only.
     let descriptor =
@@ -789,14 +1107,20 @@ pub fn serve_helper_pipe(pipe_name: &str, helper: &Helper) -> Result<()> {
     let attributes = descriptor.attributes();
     let path = wide(&pipe_path(pipe_name));
 
+    spawn_lifetime_watchdog(helper.clone(), parent_pid);
+
     loop {
-        // SAFETY: path/attributes are valid for the call.
+        if super::helper_exit_requested() {
+            return Ok(());
+        }
+        // SAFETY: path/attributes are valid for the call; unlimited instances
+        // allow concurrent Status / Disconnect / Connect requests.
         let pipe = unsafe {
             CreateNamedPipeW(
                 path.as_ptr(),
-                PIPE_ACCESS_DUPLEX,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
                 PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
+                PIPE_UNLIMITED_INSTANCES,
                 64 * 1024,
                 64 * 1024,
                 0,
@@ -807,79 +1131,79 @@ pub fn serve_helper_pipe(pipe_name: &str, helper: &Helper) -> Result<()> {
             return Err(last_error("create helper pipe"));
         }
         let pipe = OwnedHandle(pipe);
-        // SAFETY: pipe is a fresh server instance waiting for one client.
-        let connected = unsafe { ConnectNamedPipe(pipe.0, ptr::null_mut()) };
-        // SAFETY: error code distinguishes "already connected" from failure.
-        if connected == 0 && unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
-            return Err(last_error("wait for helper pipe client"));
+        match accept_pipe(pipe.0) {
+            Ok(false) => {}
+            Ok(true) => {
+                let helper = helper.clone();
+                std::thread::spawn(move || {
+                    let pipe = pipe;
+                    let _ = serve_one_client(pipe.0, &helper);
+                    // SAFETY: disconnect before closing the instance handle.
+                    unsafe { DisconnectNamedPipe(pipe.0) };
+                });
+            }
+            Err(error) => {
+                if super::helper_exit_requested() {
+                    return Ok(());
+                }
+                return Err(error);
+            }
         }
-
-        let outcome = (|| -> Result<()> {
-            validate_pipe_client(pipe.0)?;
-            let request_bytes = read_line(pipe.0)?;
-            let request: HelperRequest = serde_json::from_slice(&request_bytes)
-                .map_err(|e| Error::Helper(format!("invalid helper request: {e}")))?;
-            let response = helper.handle(request);
-            let mut response_bytes = serde_json::to_vec(&response)
-                .map_err(|e| Error::Helper(format!("encode helper response: {e}")))?;
-            response_bytes.push(b'\n');
-            write_all(pipe.0, &response_bytes)
-        })();
-
-        // SAFETY: disconnect before closing the instance.
-        unsafe { DisconnectNamedPipe(pipe.0) };
-        drop(pipe);
-
-        if super::helper_exit_requested() {
-            return outcome;
-        }
-        // A failed request (e.g. a rejected client) must not kill the helper.
-        let _ = outcome;
     }
 }
 
-/// IPC client held by the UI process. Each request opens a fresh pipe
-/// connection, matching the helper's one-request-per-instance loop.
+/// IPC client held by the UI process. Each request opens its own overlapped
+/// pipe connection with a hard deadline, so requests can safely run in
+/// parallel and never hang forever.
 pub struct HelperClient {
     pipe_name: String,
-    _process: Option<OwnedHandle>,
+    process: Option<OwnedHandle>,
 }
 
 impl HelperClient {
-    /// Sends one request and waits for the response.
+    /// Sends one request and waits up to 5 seconds for the response.
     pub fn request(&self, request: &HelperRequest) -> Result<HelperResponse> {
+        self.request_with_timeout(request, Duration::from_secs(5))
+    }
+
+    /// Sends one request with an explicit total timeout.
+    pub fn request_with_timeout(
+        &self,
+        request: &HelperRequest,
+        timeout: Duration,
+    ) -> Result<HelperResponse> {
+        let deadline = Instant::now() + timeout;
         let path = wide(&pipe_path(&self.pipe_name));
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let handle = loop {
-            // SAFETY: path is NUL-terminated.
-            unsafe { WaitNamedPipeW(path.as_ptr(), 1000) };
-            // SAFETY: opening the client end of the helper pipe.
-            let handle = unsafe {
-                CreateFileW(
-                    path.as_ptr(),
-                    GENERIC_READ | GENERIC_WRITE,
-                    FILE_SHARE_NONE,
-                    ptr::null(),
-                    OPEN_EXISTING,
-                    0,
-                    ptr::null_mut(),
-                )
-            };
-            if handle != INVALID_HANDLE_VALUE {
-                break OwnedHandle(handle);
-            }
-            if Instant::now() >= deadline {
-                return Err(last_error("connect to helper pipe"));
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        };
+        let handle = open_client_pipe(&path, deadline)?;
         let mut bytes = serde_json::to_vec(request)
             .map_err(|e| Error::Helper(format!("encode helper request: {e}")))?;
         bytes.push(b'\n');
-        write_all(handle.0, &bytes)?;
-        let response_bytes = read_line(handle.0)?;
+        write_all_timed(handle.0, &bytes, deadline)?;
+        let response_bytes = read_line_timed(handle.0, deadline)?;
         serde_json::from_slice(&response_bytes)
             .map_err(|e| Error::Helper(format!("invalid helper response: {e}")))
+    }
+
+    /// Hard-stops the helper process as a last-resort cleanup. Windows kills
+    /// sing-box via its Job Object and removes the dynamic WFP kill-switch
+    /// session as soon as the helper process exits.
+    pub fn terminate_process(&self) {
+        if let Some(process) = &self.process {
+            // SAFETY: process is a handle returned by ShellExecuteExW; ignore errors if exited.
+            if unsafe { TerminateProcess(process.0, 0) } != 0 {
+                unsafe { WaitForSingleObject(process.0, 3000) };
+            }
+        }
+    }
+
+    /// Whether the helper process is still running.
+    #[must_use]
+    pub fn is_running(&self) -> bool {
+        self.process.as_ref().is_none_or(|process| {
+            // SAFETY: WaitForSingleObject on an owned process handle.
+            let wr = unsafe { WaitForSingleObject(process.0, 0) };
+            wr != WAIT_OBJECT_0
+        })
     }
 }
 
@@ -889,7 +1213,8 @@ pub fn launch_helper() -> Result<HelperClient> {
     let exe = std::env::current_exe().map_err(|e| Error::io("locate own executable", e))?;
     let verb = wide("runas");
     let file = wide_path(&exe);
-    let params = wide(&format!("--helper {pipe_name}"));
+    let parent_pid = std::process::id();
+    let params = wide(&format!("--helper {pipe_name} {parent_pid}"));
     let mut info = SHELLEXECUTEINFOW {
         cbSize: u32::try_from(size_of::<SHELLEXECUTEINFOW>()).unwrap_or(0),
         fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
@@ -914,7 +1239,7 @@ pub fn launch_helper() -> Result<HelperClient> {
         let code = unsafe { GetLastError() };
         if code == 1223 {
             return Err(Error::Helper(
-                "administrator permission was declined; WindBro needs it to create the tunnel"
+                "administrator permission was declined; Badban needs it to create the tunnel"
                     .into(),
             ));
         }
@@ -927,22 +1252,27 @@ pub fn launch_helper() -> Result<HelperClient> {
     } else {
         Some(OwnedHandle(info.hProcess))
     };
-    let client = HelperClient {
-        pipe_name,
-        _process: process,
-    };
-    // Wait until the helper answers a status request (UAC + startup time).
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let client = HelperClient { pipe_name, process };
+    // Wait until the helper answers a status request (startup takes <2s).
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
-        match client.request(&HelperRequest::Status) {
+        if let Some(proc_handle) = &client.process {
+            if unsafe { WaitForSingleObject(proc_handle.0, 0) } == WAIT_OBJECT_0 {
+                return Err(Error::Helper(
+                    "the elevated helper exited during startup".into(),
+                ));
+            }
+        }
+        match client.request_with_timeout(&HelperRequest::Status, Duration::from_millis(1500)) {
             Ok(_) => return Ok(client),
             Err(error) => {
                 if Instant::now() >= deadline {
+                    client.terminate_process();
                     return Err(Error::Helper(format!(
                         "the elevated helper did not start in time ({error})"
                     )));
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(200));
             }
         }
     }

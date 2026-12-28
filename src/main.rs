@@ -43,10 +43,11 @@ fn main() -> ExitCode {
         }
         Some("--helper") => {
             let Some(pipe_name) = args.get(2) else {
-                eprintln!("usage: Badban --helper <pipe-name>");
+                eprintln!("usage: Badban --helper <pipe-name> [parent-pid]");
                 return ExitCode::FAILURE;
             };
-            match windbro::helper::run_helper(pipe_name) {
+            let parent_pid = args.get(3).and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            match windbro::helper::run_helper(pipe_name, parent_pid) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("helper failed: {error}");

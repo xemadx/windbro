@@ -5,7 +5,7 @@ use rustls::pki_types::ServerName;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tokio_rustls::TlsConnector;
 
 const PING_TIMEOUT: Duration = Duration::from_secs(3);
@@ -46,20 +46,33 @@ pub async fn ping_host(hostname: &str) -> Option<u32> {
 }
 
 /// Pings many hosts with bounded parallelism, preserving input order.
+///
+/// At most [`MAX_PARALLEL`] tasks exist at once (no task-per-host flood),
+/// and the whole batch is capped so a dead network never stalls the UI.
 pub async fn ping_many(hostnames: Vec<String>) -> Vec<Option<u32>> {
-    let semaphore = Arc::new(Semaphore::new(MAX_PARALLEL));
-    let mut handles = Vec::with_capacity(hostnames.len());
-    for hostname in hostnames {
-        let semaphore = Arc::clone(&semaphore);
-        handles.push(tokio::spawn(async move {
-            let _permit = semaphore.acquire_owned().await.ok()?;
-            ping_host(&hostname).await
-        }));
+    let total = hostnames.len();
+    let mut results = vec![None; total];
+    if total == 0 {
+        return results;
     }
-    let mut results = Vec::with_capacity(handles.len());
-    for handle in handles {
-        results.push(handle.await.ok().flatten());
-    }
+    let batch = async {
+        let mut indexed: Vec<(usize, String)> = hostnames.into_iter().enumerate().collect();
+        indexed.reverse();
+        let mut set: JoinSet<(usize, Option<u32>)> = JoinSet::new();
+        while !indexed.is_empty() || !set.is_empty() {
+            while !indexed.is_empty() && set.len() < MAX_PARALLEL {
+                if let Some((idx, hostname)) = indexed.pop() {
+                    set.spawn(async move { (idx, ping_host(&hostname).await) });
+                }
+            }
+            if let Some(Ok((idx, ms))) = set.join_next().await {
+                if let Some(slot) = results.get_mut(idx) {
+                    *slot = ms;
+                }
+            }
+        }
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(9), batch).await;
     results
 }
 

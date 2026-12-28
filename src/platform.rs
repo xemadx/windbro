@@ -148,6 +148,7 @@ mod stub {
         pub const fn apply(
             _engine_path: &Path,
             _app_path: &Path,
+            _tun_index: u32,
             _allow_lan: bool,
         ) -> Result<Option<Self>> {
             Ok(None)
@@ -157,6 +158,12 @@ mod stub {
     /// TUN adapter byte counters. Stub off Windows: no adapter.
     #[must_use]
     pub const fn tun_counters() -> Option<(u64, u64)> {
+        None
+    }
+
+    /// TUN interface index. Stub off Windows: no adapter.
+    #[must_use]
+    pub const fn tun_interface_index() -> Option<u32> {
         None
     }
 
@@ -172,7 +179,7 @@ mod stub {
     }
 
     /// Serves helper IPC. Stub off Windows.
-    pub fn serve_helper_pipe(_pipe_name: &str, _helper: &Helper) -> Result<()> {
+    pub fn serve_helper_pipe(_pipe_name: &str, _helper: &Helper, _parent_pid: u32) -> Result<()> {
         Err(Error::Helper(
             "the elevated helper is only available on Windows".into(),
         ))
@@ -198,13 +205,33 @@ mod stub {
                 "the elevated helper is only available on Windows".into(),
             ))
         }
+
+        /// Sends one request with a timeout.
+        pub fn request_with_timeout(
+            &self,
+            _request: &crate::ipc::HelperRequest,
+            _timeout: std::time::Duration,
+        ) -> Result<crate::ipc::HelperResponse> {
+            self.request(_request)
+        }
+
+        /// Hard-stops the helper process (stub no-op).
+        pub fn terminate_process(&self) {
+            let _ = self;
+        }
+
+        /// Whether the helper process is running (stub false).
+        #[must_use]
+        pub const fn is_running(&self) -> bool {
+            false
+        }
     }
 }
 
 #[cfg(not(windows))]
 pub use stub::{
     HelperClient, JobGuard, KillSwitchGuard, acquire_single_instance, is_elevated, launch_helper,
-    protect_secret, serve_helper_pipe, tun_counters, unprotect_secret,
+    protect_secret, serve_helper_pipe, tun_counters, tun_interface_index, unprotect_secret,
 };
 
 #[cfg(windows)]
@@ -212,5 +239,5 @@ mod windows_impl;
 #[cfg(windows)]
 pub use windows_impl::{
     HelperClient, JobGuard, KillSwitchGuard, acquire_single_instance, is_elevated, launch_helper,
-    protect_secret, serve_helper_pipe, tun_counters, unprotect_secret,
+    protect_secret, serve_helper_pipe, tun_counters, tun_interface_index, unprotect_secret,
 };

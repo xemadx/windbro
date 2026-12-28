@@ -13,7 +13,7 @@ SetCompressor /SOLID lzma
 !endif
 
 !define APP_NAME "Badban"
-!define APP_VERSION "2.0.0-beta.7"
+!define APP_VERSION "2.0.0-beta.8"
 !define APP_PUBLISHER "WindBro contributors"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\WindBro"
 
@@ -55,6 +55,13 @@ FunctionEnd
 
 Section "Badban" SecMain
   SetRegView 64
+  ; Stop a running older copy so upgrades never fail on locked files.
+  ; Helper exit (or Job/WFP teardown) also releases tunnel and kill switch.
+  nsExec::ExecToLog 'taskkill /F /IM Badban.exe'
+  Pop $0
+  nsExec::ExecToLog 'taskkill /F /IM sing-box.exe'
+  Pop $0
+  Sleep 500
   SetShellVarContext all
   SetOutPath "$INSTDIR"
   File "${STAGE_DIR}\Badban.exe"
