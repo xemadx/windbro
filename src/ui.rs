@@ -156,6 +156,7 @@ const fn demo_servers() -> Vec<DataCenter> {
 }
 
 #[cfg(feature = "demo")]
+#[allow(clippy::unnecessary_wraps)] // non-demo stub below returns None
 fn demo_session() -> Option<SessionInfo> {
     Some(SessionInfo {
         auth_hash: zeroize::Zeroizing::new("demo".into()),
@@ -174,6 +175,7 @@ const fn demo_session() -> Option<SessionInfo> {
 }
 
 #[cfg(feature = "demo")]
+#[allow(clippy::unnecessary_wraps)] // non-demo stub below returns None
 fn demo_captcha() -> Option<Captcha> {
     Some(Captcha {
         top: 54,
