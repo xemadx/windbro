@@ -51,50 +51,88 @@ header { display: flex; align-items: center; gap: 13px; }
   100% { border-color: var(--line); box-shadow: 0 22px 50px rgba(0,0,0,.42), inset 0 1px 0 rgba(255,255,255,.05); }
 }
 .status-row { display: flex; align-items: center; gap: 18px; }
-.power {
-  position: relative; width: 92px; height: 92px; border-radius: 50%; border: none; cursor: pointer; flex: none;
-  font-size: 40px; font-weight: 800; line-height: 1; color: #16223d; display: grid; place-items: center;
-  background: linear-gradient(150deg, #ffffff, #dbe6f7);
-  box-shadow: inset 0 -6px 14px rgba(22,34,61,.14), inset 0 2px 3px rgba(255,255,255,.9), 0 16px 36px rgba(0,0,0,.45);
-  transition: transform .12s ease, box-shadow .25s ease, background .25s ease, color .25s ease;
+/* ---- Badban toggle switch: logo knob, off / mid / on ---- */
+.toggle-switch {
+  position: relative; width: 160px; height: 88px; border-radius: 999px; flex: none;
+  border: 1px solid var(--line); cursor: pointer; font: inherit; padding: 0;
+  background: linear-gradient(150deg, #26355a, #141f38);
+  box-shadow: inset 0 3px 12px rgba(0,0,0,.55), inset 0 -1px 0 rgba(255,255,255,.08), 0 16px 36px rgba(0,0,0,.45);
+  transition: background .35s ease, box-shadow .35s ease, transform .12s ease;
 }
-.power:hover { transform: translateY(-2px) scale(1.025); }
-.power:active { transform: scale(.94); }
-.power:focus-visible { outline: 3px solid rgba(79,124,255,.65); outline-offset: 3px; }
-.power.on {
-  color: #fff;
-  background: linear-gradient(150deg, #2ee06f, #16a34a);
-  box-shadow: inset 0 -8px 16px rgba(0,0,0,.18), 0 0 0 7px rgba(34,197,94,.16), 0 18px 42px rgba(34,197,94,.45);
+.toggle-switch:hover { transform: translateY(-1px); }
+.toggle-switch:active { transform: scale(.98); }
+.toggle-switch:focus-visible { outline: 3px solid rgba(79,124,255,.65); outline-offset: 3px; }
+.toggle-switch.on {
+  background: linear-gradient(150deg, #2ee06f, #15803d);
+  border-color: rgba(46,224,111,.6);
+  box-shadow: inset 0 3px 12px rgba(0,0,0,.28), 0 0 0 7px rgba(34,197,94,.14), 0 18px 42px rgba(34,197,94,.42);
 }
-.power.off-flash {
-  color: #fff;
-  background: linear-gradient(150deg, #f87171, #dc2626);
-  box-shadow: inset 0 -8px 16px rgba(0,0,0,.2), 0 0 0 7px rgba(239,68,68,.18), 0 18px 42px rgba(239,68,68,.45);
-}
-.power.busy {
-  color: #fff;
+.toggle-switch.mid {
   background: linear-gradient(150deg, #fbbf24, #d97706);
-  box-shadow: inset 0 -8px 16px rgba(0,0,0,.16), 0 0 0 7px rgba(245,158,11,.16), 0 18px 42px rgba(245,158,11,.4);
+  border-color: rgba(245,158,11,.6);
+  box-shadow: inset 0 3px 12px rgba(0,0,0,.28), 0 0 0 7px rgba(245,158,11,.14), 0 18px 42px rgba(245,158,11,.38);
   animation: pulse 1.1s ease-in-out infinite;
 }
-@keyframes pulse { 50% { box-shadow: inset 0 -8px 16px rgba(0,0,0,.16), 0 0 0 15px rgba(245,158,11,.05), 0 18px 42px rgba(245,158,11,.4); } }
+@keyframes pulse { 50% { box-shadow: inset 0 3px 12px rgba(0,0,0,.28), 0 0 0 15px rgba(245,158,11,.05), 0 18px 42px rgba(245,158,11,.38); } }
+.toggle-label {
+  position: absolute; top: 50%; transform: translateY(-50%);
+  font-size: 14px; font-weight: 800; color: rgba(255,255,255,.92);
+  transition: opacity .3s ease; pointer-events: none;
+}
+.toggle-label.label-on { inset-inline-start: 22px; }
+.toggle-label.label-off { inset-inline-end: 22px; color: #97a9c9; }
+.toggle-switch.off .label-on { opacity: 0; }
+.toggle-switch.on .label-off { opacity: 0; }
+.toggle-switch.mid .toggle-label { opacity: .35; }
+.toggle-knob {
+  position: absolute; top: 7px; inset-inline-start: 8px; width: 72px; height: 72px;
+  border-radius: 50%; display: grid; place-items: center;
+  background: linear-gradient(150deg, #ffffff, #dbe6f7);
+  box-shadow: inset 0 -6px 14px rgba(22,34,61,.16), inset 0 2px 3px rgba(255,255,255,.9), 0 10px 26px rgba(0,0,0,.45);
+  transition: transform .5s cubic-bezier(.34,1.45,.64,1);
+}
+/* RTL (default): knob starts at the right, slides left when on. */
+.toggle-switch.on .toggle-knob { transform: translateX(-72px); }
+.toggle-switch.mid .toggle-knob { transform: translateX(-36px); }
+/* LTR: mirrored. */
+.app[dir="ltr"] .toggle-switch.on .toggle-knob { transform: translateX(72px); }
+.app[dir="ltr"] .toggle-switch.mid .toggle-knob { transform: translateX(36px); }
+.toggle-logo {
+  width: 50px; height: 50px; object-fit: contain; pointer-events: none;
+  filter: grayscale(.75); opacity: .72; transition: filter .35s ease, opacity .35s ease;
+}
+.toggle-switch.on .toggle-logo { filter: drop-shadow(0 4px 10px rgba(21,128,61,.45)); opacity: 1; }
+.toggle-switch.mid .toggle-logo { filter: grayscale(.3); opacity: .9; }
+/* Spinner ring around the knob while connecting/reconnecting. */
+.toggle-switch.mid .toggle-knob::after {
+  content: ""; position: absolute; inset: -5px; border-radius: 50%;
+  border: 4px solid rgba(245,158,11,.25); border-top-color: #fff;
+  animation: spin .7s linear infinite;
+}
+.toggle-badge {
+  position: absolute; bottom: -3px; inset-inline-end: -3px; width: 30px; height: 30px;
+  border-radius: 50%; display: grid; place-items: center;
+  font-size: 16px; font-weight: 800; line-height: 1; color: #fff;
+  border: 3px solid #101a30; animation: pop .5s cubic-bezier(.2,1.7,.4,1);
+}
+.toggle-switch.on .toggle-badge { background: linear-gradient(150deg, #2ee06f, #16a34a); }
+.toggle-switch.off .toggle-badge { background: linear-gradient(150deg, #64748b, #475569); }
+.toggle-switch.off.flash-off .toggle-badge { background: linear-gradient(150deg, #f87171, #dc2626); }
 /* One-shot halo ring the moment the state flips. */
-.power.flash-on::after, .power.off-flash::after {
-  content: ""; position: absolute; inset: -5px; border-radius: 50%; pointer-events: none;
+.toggle-switch.flash-on::after, .toggle-switch.flash-off::after {
+  content: ""; position: absolute; inset: -5px; border-radius: 999px; pointer-events: none;
   animation: halo 1.25s ease-out forwards;
 }
-.power.flash-on::after { border: 3px solid rgba(46,224,111,.85); }
-.power.off-flash::after { border: 3px solid rgba(248,113,113,.85); }
+.toggle-switch.flash-on::after { border: 3px solid rgba(46,224,111,.85); }
+.toggle-switch.flash-off::after { border: 3px solid rgba(248,113,113,.85); }
 @keyframes halo {
-  0% { transform: scale(.88); opacity: 1; }
-  100% { transform: scale(1.55); opacity: 0; }
+  0% { transform: scale(.94); opacity: 1; }
+  100% { transform: scale(1.12); opacity: 0; }
 }
-.power-icon { display: block; animation: pop .5s cubic-bezier(.2,1.7,.4,1); }
 @keyframes pop {
   0% { transform: scale(.3) rotate(-14deg); opacity: 0; }
   100% { transform: scale(1) rotate(0); opacity: 1; }
 }
-.power-spinner { width: 34px; height: 34px; border-width: 4px; border-color: rgba(255,255,255,.35); border-top-color: #fff; }
 .status-title { font-size: 24px; font-weight: 800; line-height: 1.35; transition: opacity .15s; }
 .status-sub { color: var(--muted); font-size: 13.5px; margin-top: 4px; line-height: 1.85; }
 .status-sub .ip { color: var(--accent2); font-weight: 700; direction: ltr; unicode-bidi: embed; }

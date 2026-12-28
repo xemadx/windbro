@@ -27,6 +27,12 @@
 - **TCP keepalive 30s/15s** on the proxy outbound (sing-box default
   is 5m/75s): idle CONNECT streams keep their NAT mapping instead of
   being silently dropped, and dead peers are detected quickly.
+- **Badban toggle switch.** The round power button is now a proper
+  toggle: the Badban logo rides the knob, off/on are unmistakable
+  (قطع/وصل labels, green ✓ badge when on, ✕ when off), connecting
+  and reconnecting park the knob in the middle with a spinner ring,
+  and the knob position is derived only from the real connection
+  state — rapid repeat clicks are debounced and cannot desync it.
 - The probe itself is now a direct CONNECT+TLS to the pinned IP
   (certificate still verified against the hostname) with two
   independent IP endpoints, so one endpoint's outage cannot make a

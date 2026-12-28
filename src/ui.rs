@@ -288,6 +288,32 @@ enum Flash {
     Off,
 }
 
+/// Toggle-switch knob position, derived *only* from the real
+/// pending/helper state — there is no separate local toggle state
+/// that could desync ("گیج نزنه"): rapid clicks are debounced by
+/// `pending`, and the knob always shows where the connection
+/// actually is: off, in-between (connecting/reconnecting/
+/// disconnecting), or on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TogglePos {
+    Off,
+    Mid,
+    On,
+}
+
+const fn toggle_position(
+    pending: Option<Pending>,
+    state: &ConnectionState,
+    connected: bool,
+) -> TogglePos {
+    match pending {
+        Some(_) => TogglePos::Mid,
+        None if connected => TogglePos::On,
+        None if state.is_busy() => TogglePos::Mid,
+        None => TogglePos::Off,
+    }
+}
+
 #[derive(Clone, PartialEq)]
 enum Screen {
     Loading,
@@ -1247,35 +1273,46 @@ fn main_view(
         None if reconnecting => "card hero hero-reconnecting",
         None => "card hero",
     };
-    let power_class = if pending().is_some() || (state_busy && !connected) {
-        "power busy"
-    } else if connected && flash() == Some(Flash::On) {
-        "power on flash-on"
-    } else if connected {
-        "power on"
-    } else if flash() == Some(Flash::Off) {
-        "power off-flash"
-    } else {
-        "power"
+    let toggle_pos = toggle_position(pending(), &state, connected);
+    let toggle_class = match (toggle_pos, flash()) {
+        (TogglePos::On, Some(Flash::On)) => "toggle-switch on flash-on",
+        (TogglePos::On, _) => "toggle-switch on",
+        (TogglePos::Mid, _) => "toggle-switch mid",
+        (TogglePos::Off, Some(Flash::Off)) => "toggle-switch off flash-off",
+        (TogglePos::Off, _) => "toggle-switch off",
     };
-    let power_icon = if connected {
-        "✓"
-    } else if flash() == Some(Flash::Off) && pending().is_none() {
-        "✕"
+    let toggle_badge = match toggle_pos {
+        TogglePos::On => "✓",
+        TogglePos::Off => "✕",
+        TogglePos::Mid => "",
+    };
+    let toggle_checked = if toggle_pos == TogglePos::On {
+        "true"
     } else {
-        "⏻"
+        "false"
     };
 
     rsx! {
         div { class: "{hero_class}",
             div { class: "status-row",
                 button {
-                    class: "{power_class}",
+                    class: "{toggle_class}",
+                    r#type: "button",
+                    role: "switch",
+                    aria_checked: "{toggle_checked}",
+                    aria_label: t("اتصال بادبان", "Badban connection"),
                     onclick: power_click,
-                    if pending().is_some() || reconnecting {
-                        div { class: "spinner power-spinner" }
-                    } else {
-                        span { class: "power-icon", "{power_icon}" }
+                    span { class: "toggle-label label-on", {t("وصل", "ON")} }
+                    span { class: "toggle-label label-off", {t("قطع", "OFF")} }
+                    span { class: "toggle-knob",
+                        img {
+                            class: "toggle-logo",
+                            src: "data:image/png;base64,{LOGO_B64}",
+                            alt: "Badban",
+                        }
+                        if toggle_pos != TogglePos::Mid {
+                            span { class: "toggle-badge", "{toggle_badge}" }
+                        }
                     }
                 }
                 div {
@@ -1461,5 +1498,50 @@ fn main_view(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod toggle_tests {
+    use super::{Pending, TogglePos, toggle_position};
+    use crate::state::ConnectionState;
+
+    #[test]
+    fn knob_position_follows_real_state_only() {
+        let off = ConnectionState::Disconnected;
+        let on = ConnectionState::Connected { public_ip: None };
+        // Settled states.
+        assert_eq!(toggle_position(None, &off, false), TogglePos::Off);
+        assert_eq!(toggle_position(None, &on, true), TogglePos::On);
+        // Helper-driven transitions sit in the middle, never fake-on.
+        assert_eq!(
+            toggle_position(None, &ConnectionState::Connecting, false),
+            TogglePos::Mid
+        );
+        assert_eq!(
+            toggle_position(None, &ConnectionState::Reconnecting, false),
+            TogglePos::Mid
+        );
+        // A click in flight is mid from either direction, so rapid
+        // repeat clicks (debounced by pending) cannot flip it around.
+        assert_eq!(
+            toggle_position(Some(Pending::Connecting), &off, false),
+            TogglePos::Mid
+        );
+        assert_eq!(
+            toggle_position(Some(Pending::Disconnecting), &on, false),
+            TogglePos::Mid
+        );
+        // Failed is off, honestly.
+        assert_eq!(
+            toggle_position(
+                None,
+                &ConnectionState::Failed {
+                    message: "x".into()
+                },
+                false
+            ),
+            TogglePos::Off
+        );
     }
 }
