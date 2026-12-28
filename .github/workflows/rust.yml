@@ -110,12 +110,14 @@ jobs:
             $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             Write-Host "engine $($_.Name) $($_.Length) $hash"
           }
+          Get-ChildItem $stage | ForEach-Object { Write-Host "stage $($_.Name) $($_.Length)" }
           foreach ($cliArg in @("--version", "--self-test")) {
             $outFile = Join-Path $env:RUNNER_TEMP "windbro-cli.txt"
             $proc = Start-Process "$stage/Babban.exe" -ArgumentList $cliArg -Wait -PassThru `
               -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err"
             Get-Content $outFile -ErrorAction SilentlyContinue
             Get-Content "$outFile.err" -ErrorAction SilentlyContinue
+            Write-Host "Badban $cliArg exit code: $($proc.ExitCode)"
             if ($proc.ExitCode -ne 0) { throw "Badban $cliArg exited $($proc.ExitCode)" }
           }
           $exe = Get-Item "$stage/Babban.exe"
