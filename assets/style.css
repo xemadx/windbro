@@ -52,6 +52,7 @@ header { display: flex; align-items: center; gap: 13px; }
 }
 .status-row { display: flex; align-items: center; gap: 16px; }
 .status-row > div:nth-child(2) { flex: 1; min-width: 0; }
+.status-row .spacer { flex: 0; }
 /* ---- Badban toggle switch: logo knob, off / mid / on ---- */
 .toggle-switch {
   position: relative; width: 148px; height: 82px; border-radius: 999px; flex: none;
