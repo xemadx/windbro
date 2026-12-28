@@ -70,15 +70,20 @@ pub fn validate_api_domain(domain: &str) -> Result<&'static str> {
         .ok_or_else(|| Error::Validation(format!("API domain is not allowlisted: {domain}")))
 }
 
-/// Validates a token-like string (session hash, loc hash, alc entry).
+/// Validates an opaque server token (session hash, loc hash, alc entry).
+///
+/// The real Windscribe session hash is NOT limited to `[A-Za-z0-9-_.=]`:
+/// on Android beta.3 that allowlist rejected a genuine hash after a
+/// correctly solved captcha, showing "session hash invalid" even though
+/// the server had accepted the login. The original Python client accepts
+/// the hash verbatim. We only require header-safe visible ASCII (no
+/// space/control/CR/LF, so it can never break the Authorization header)
+/// plus a generous length cap.
 pub fn validate_token(value: &str, field: &str, max_len: usize) -> Result<String> {
     if value.is_empty() || value.len() > max_len {
         return Err(Error::Validation(format!("{field} has an invalid length")));
     }
-    if !value
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'='))
-    {
+    if !value.bytes().all(|b| (33..=126).contains(&b)) {
         return Err(Error::Validation(format!(
             "{field} contains unexpected characters"
         )));

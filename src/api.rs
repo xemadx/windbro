@@ -96,7 +96,7 @@ pub fn parse_auth_token(data: &Value) -> Result<AuthToken> {
         _ => None,
     };
     let token = match obj.get("token") {
-        Some(Value::String(s)) if !s.is_empty() => Some(validate_token(s, "secure token", 512)?),
+        Some(Value::String(s)) if !s.is_empty() => Some(validate_token(s, "secure token", 4096)?),
         Some(Value::Number(n)) => Some(n.to_string()),
         _ => None,
     };
@@ -113,13 +113,13 @@ pub fn parse_session(data: &Value, fallback_hash: &str) -> Result<SessionInfo> {
     let hash = if hash.is_empty() {
         fallback_hash.to_owned()
     } else {
-        validate_token(hash, "session hash", 512)?
+        validate_token(hash, "session hash", 4096)?
     };
     if hash.is_empty() {
         return Err(Error::InvalidResponse("session hash is missing".into()));
     }
     let loc_hash = match as_str(obj.get("loc_hash")) {
-        Some(s) if !s.is_empty() => Some(validate_token(s, "loc_hash", 256)?),
+        Some(s) if !s.is_empty() => Some(validate_token(s, "loc_hash", 1024)?),
         _ => None,
     };
     let mut alc = Vec::new();
@@ -129,7 +129,7 @@ pub fn parse_session(data: &Value, fallback_hash: &str) -> Result<SessionInfo> {
         }
         for item in items {
             if let Some(s) = item.as_str() {
-                alc.push(validate_token(s, "alc entry", 128)?);
+                alc.push(validate_token(s, "alc entry", 512)?);
             }
         }
     }
@@ -578,6 +578,32 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].hostnames().len(), 2);
         assert_eq!(list[0].hosts[0].hostname, "ams-001.windscribe.com");
+    }
+
+    #[test]
+    fn session_hash_with_real_world_characters() {
+        // Regression: a genuine session hash may contain base64/other
+        // visible-ASCII characters and exceed 512 chars. The old
+        // [A-Za-z0-9-_.=] allowlist rejected it after a correct captcha.
+        let hash = format!(
+            "16816824-1-1549308123-AbC+/xYz==:q%7E{}",
+            "aB3+/=".repeat(120)
+        );
+        let data = json!({
+            "session_auth_hash": hash,
+            "username": "emad",
+            "is_premium": 0,
+            "loc_hash": "loc+/hash=:42",
+            "alc": ["alc+/1", "alc:2"]
+        });
+        let session = parse_session(&data, "").expect("parse");
+        assert_eq!(&*session.auth_hash, hash);
+        assert_eq!(session.loc_hash.as_deref(), Some("loc+/hash=:42"));
+        // Header-unsafe values are still refused.
+        for bad in ["a b", "a\r\nInjected: x", "a\tb"] {
+            let data = json!({ "session_auth_hash": bad });
+            assert!(parse_session(&data, "").is_err());
+        }
     }
 
     #[test]
