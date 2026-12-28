@@ -597,7 +597,7 @@ mod tests {
             "alc": ["alc+/1", "alc:2"]
         });
         let session = parse_session(&data, "").expect("parse");
-        assert_eq!(&*session.auth_hash, hash);
+        assert_eq!(&*session.auth_hash, hash.as_str());
         assert_eq!(session.loc_hash.as_deref(), Some("loc+/hash=:42"));
         // Header-unsafe values are still refused.
         for bad in ["a b", "a\r\nInjected: x", "a\tb"] {
