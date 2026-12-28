@@ -50,10 +50,11 @@ header { display: flex; align-items: center; gap: 13px; }
   0% { border-color: rgba(239,68,68,.95); box-shadow: 0 0 0 3px rgba(239,68,68,.55), 0 0 90px rgba(239,68,68,.55); }
   100% { border-color: var(--line); box-shadow: 0 22px 50px rgba(0,0,0,.42), inset 0 1px 0 rgba(255,255,255,.05); }
 }
-.status-row { display: flex; align-items: center; gap: 18px; }
+.status-row { display: flex; align-items: center; gap: 16px; }
+.status-row > div:nth-child(2) { flex: 1; min-width: 0; }
 /* ---- Badban toggle switch: logo knob, off / mid / on ---- */
 .toggle-switch {
-  position: relative; width: 160px; height: 88px; border-radius: 999px; flex: none;
+  position: relative; width: 148px; height: 82px; border-radius: 999px; flex: none;
   border: 1px solid var(--line); cursor: pointer; font: inherit; padding: 0;
   background: linear-gradient(150deg, #26355a, #141f38);
   box-shadow: inset 0 3px 12px rgba(0,0,0,.55), inset 0 -1px 0 rgba(255,255,255,.08), 0 16px 36px rgba(0,0,0,.45);
@@ -85,20 +86,20 @@ header { display: flex; align-items: center; gap: 13px; }
 .toggle-switch.on .label-off { opacity: 0; }
 .toggle-switch.mid .toggle-label { opacity: .35; }
 .toggle-knob {
-  position: absolute; top: 7px; inset-inline-start: 8px; width: 72px; height: 72px;
+  position: absolute; top: 7px; inset-inline-start: 8px; width: 66px; height: 66px;
   border-radius: 50%; display: grid; place-items: center;
   background: linear-gradient(150deg, #ffffff, #dbe6f7);
   box-shadow: inset 0 -6px 14px rgba(22,34,61,.16), inset 0 2px 3px rgba(255,255,255,.9), 0 10px 26px rgba(0,0,0,.45);
   transition: transform .5s cubic-bezier(.34,1.45,.64,1);
 }
 /* RTL (default): knob starts at the right, slides left when on. */
-.toggle-switch.on .toggle-knob { transform: translateX(-72px); }
-.toggle-switch.mid .toggle-knob { transform: translateX(-36px); }
+.toggle-switch.on .toggle-knob { transform: translateX(-66px); }
+.toggle-switch.mid .toggle-knob { transform: translateX(-33px); }
 /* LTR: mirrored. */
-.app[dir="ltr"] .toggle-switch.on .toggle-knob { transform: translateX(72px); }
-.app[dir="ltr"] .toggle-switch.mid .toggle-knob { transform: translateX(36px); }
+.app[dir="ltr"] .toggle-switch.on .toggle-knob { transform: translateX(66px); }
+.app[dir="ltr"] .toggle-switch.mid .toggle-knob { transform: translateX(33px); }
 .toggle-logo {
-  width: 50px; height: 50px; object-fit: contain; pointer-events: none;
+  width: 46px; height: 46px; object-fit: contain; pointer-events: none;
   filter: grayscale(.75); opacity: .72; transition: filter .35s ease, opacity .35s ease;
 }
 .toggle-switch.on .toggle-logo { filter: drop-shadow(0 4px 10px rgba(21,128,61,.45)); opacity: 1; }
@@ -143,12 +144,13 @@ header { display: flex; align-items: center; gap: 13px; }
   background: rgba(34,211,238,.10); border: 1px solid rgba(34,211,238,.32); color: #a5f3fc;
 }
 .speed-pill.up { background: rgba(167,139,250,.12); border-color: rgba(167,139,250,.38); color: #ddd6fe; }
-.account-line { color: var(--muted); font-size: 13px; font-weight: 600; text-align: end; }
+.account-line { color: var(--muted); font-size: 12px; font-weight: 600; text-align: end; max-width: 92px; overflow-wrap: anywhere; }
 
 /* ---- Toolbar + buttons ---- */
-.toolbar { display: flex; gap: 10px; align-items: center; }
+.toolbar { display: flex; gap: 8px; align-items: center; }
+.toolbar .btn { padding: 11px 14px; font-size: 13.5px; white-space: nowrap; flex: none; }
 .search {
-  flex: 1; display: flex; align-items: center; gap: 8px; background: rgba(10,16,32,.82);
+  flex: 1; min-width: 0; display: flex; align-items: center; gap: 8px; background: rgba(10,16,32,.82);
   border: 1px solid var(--line); border-radius: 15px; padding: 0 15px;
   transition: border-color .15s, box-shadow .15s;
 }
@@ -172,7 +174,8 @@ header { display: flex; align-items: center; gap: 13px; }
 
 /* ---- Server list ---- */
 .server-list { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 9px; padding-inline-end: 5px; }
-.server-list::-webkit-scrollbar { width: 8px; }
+.server-list::-webkit-scrollbar, .login-wrap::-webkit-scrollbar { width: 6px; }
+.login-wrap::-webkit-scrollbar-thumb { background: #26355a; border-radius: 99px; }
 .server-list::-webkit-scrollbar-thumb { background: #26355a; border-radius: 99px; }
 .server {
   display: flex; align-items: center; gap: 14px; padding: 13px 16px; cursor: pointer;

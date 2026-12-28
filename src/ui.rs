@@ -33,9 +33,13 @@ const CAPTCHA_SPACE: f64 = 221.0;
 
 /// Launches the desktop UI.
 pub fn launch() {
+    launch_sized(500.0, 780.0);
+}
+
+fn launch_sized(width: f64, height: f64) {
     let window = WindowBuilder::new()
         .with_title("Badban — بادبان")
-        .with_inner_size(LogicalSize::new(500.0, 780.0))
+        .with_inner_size(LogicalSize::new(width, height))
         .with_min_inner_size(LogicalSize::new(420.0, 620.0))
         .with_resizable(true);
     let mut config = Config::new()
@@ -63,7 +67,8 @@ static DEMO_SCENE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 #[cfg(feature = "demo")]
 pub fn launch_demo(scene: String) {
     let _ = DEMO_SCENE.set(scene);
-    launch();
+    // Fits CI runner working areas so screenshots show the whole app.
+    launch_sized(520.0, 720.0);
 }
 
 #[cfg(feature = "demo")]
@@ -197,7 +202,7 @@ const fn demo_captcha() -> Option<Captcha> {
 fn demo_status(scene: Option<&str>) -> Option<HelperStatus> {
     let label = Some("Netherlands — Amsterdam – Canal".to_owned());
     match scene {
-        Some("main-connected" | "settings") => Some(HelperStatus {
+        Some("main-connected") => Some(HelperStatus {
             state: ConnectionState::Connected {
                 public_ip: Some("203.0.113.7".into()),
             },
@@ -211,7 +216,7 @@ fn demo_status(scene: Option<&str>) -> Option<HelperStatus> {
             kill_switch_active: true,
             restarts: 1,
         }),
-        Some("main-disconnected" | "servers-ping") => Some(HelperStatus {
+        Some("main-disconnected" | "servers-ping" | "settings") => Some(HelperStatus {
             state: ConnectionState::Disconnected,
             label: None,
             kill_switch_active: false,
@@ -425,7 +430,7 @@ fn App() -> Element {
     });
     let favorites = use_signal(|| {
         if is_demo {
-            vec![2]
+            vec![1]
         } else {
             service
                 .as_ref()

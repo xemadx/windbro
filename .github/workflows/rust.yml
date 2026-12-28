@@ -219,12 +219,18 @@ jobs:
               $width = $rect.Right - $rect.Left
               $height = $rect.Bottom - $rect.Top
               if ($width -lt 300 -or $height -lt 400) { throw "demo $scene window too small: ${width}x${height}" }
-              $bitmap = New-Object System.Drawing.Bitmap $width, $height
+              $workBottom = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea.Bottom
+              $captureHeight = [Math]::Min($height, $workBottom - $rect.Top)
+              $bitmap = New-Object System.Drawing.Bitmap $width, $captureHeight
               $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
               $graphics.CopyFromScreen($rect.Left, $rect.Top, 0, 0, $bitmap.Size)
+              $graphics.Dispose()
+              # Trim the window-shadow slivers on both sides.
+              $crop = New-Object System.Drawing.Rectangle 8, 0, ($width - 16), $captureHeight
+              $cropped = $bitmap.Clone($crop, $bitmap.PixelFormat)
               $out = "dist/screenshots/badban-windows-$scene.png"
-              $bitmap.Save("$PWD/$out")
-              $graphics.Dispose(); $bitmap.Dispose()
+              $cropped.Save("$PWD/$out")
+              $cropped.Dispose(); $bitmap.Dispose()
               $file = Get-Item $out
               Write-Host "screenshot $scene ${width}x${height} $($file.Length) bytes"
               if ($file.Length -lt 20000) { throw "screenshot $scene suspiciously small" }
