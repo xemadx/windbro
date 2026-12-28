@@ -101,9 +101,9 @@ jobs:
       - name: Stage portable bundle
         run: |
           $ErrorActionPreference = "Stop"
-          $stage = "dist/Babban"
+          $stage = "dist/Badban"
           New-Item -ItemType Directory -Force "$stage/engine" | Out-Null
-          Copy-Item target/release/Babban.exe $stage/
+          Copy-Item target/release/Badban.exe $stage/
           Copy-Item engine/* "$stage/engine/"
           Copy-Item README.md, THIRD-PARTY-NOTICES.md, CHANGELOG.md $stage/
           Get-ChildItem "$stage/engine" | ForEach-Object {
@@ -113,14 +113,14 @@ jobs:
           Get-ChildItem $stage | ForEach-Object { Write-Host "stage $($_.Name) $($_.Length)" }
           foreach ($cliArg in @("--version", "--self-test")) {
             $outFile = Join-Path $env:RUNNER_TEMP "windbro-cli.txt"
-            $proc = Start-Process "$stage/Babban.exe" -ArgumentList $cliArg -Wait -PassThru `
+            $proc = Start-Process "$stage/Badban.exe" -ArgumentList $cliArg -Wait -PassThru `
               -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err"
             Get-Content $outFile -ErrorAction SilentlyContinue
             Get-Content "$outFile.err" -ErrorAction SilentlyContinue
             Write-Host "Badban $cliArg exit code: $($proc.ExitCode)"
             if ($proc.ExitCode -ne 0) { throw "Badban $cliArg exited $($proc.ExitCode)" }
           }
-          $exe = Get-Item "$stage/Babban.exe"
+          $exe = Get-Item "$stage/Badban.exe"
           Write-Host "Badban.exe size: $($exe.Length) bytes"
           Compress-Archive -Path "$stage/*" -DestinationPath "dist/Badban-2.0.0-beta.4-portable-x64.zip" -Force
 
@@ -161,7 +161,7 @@ jobs:
       - name: GUI screenshot smoke (best effort)
         continue-on-error: true
         run: |
-          $proc = Start-Process "dist/Babban/Babban.exe" -PassThru
+          $proc = Start-Process "dist/Badban/Badban.exe" -PassThru
           Start-Sleep -Seconds 10
           $alive = -not $proc.HasExited
           Write-Host "GUI alive after 10s: $alive"
