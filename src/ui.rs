@@ -318,8 +318,8 @@ fn App() -> Element {
                 div {
                     div { class: "title", "Badban — بادبان" }
                     div { class: "subtitle",
-                        {t("کلاینت غیررسمی Windscribe — پروکسی HTTPS روی پورت ۴۴۳",
-                           "Unofficial Windscribe client — HTTPS proxy on port 443")}
+                        {t("کلاینت غیررسمی Windscribe — پروکسی HTTPS",
+                           "Unofficial Windscribe client — HTTPS proxy")}
                     }
                 }
                 div { class: "spacer" }
