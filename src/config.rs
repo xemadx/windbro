@@ -127,14 +127,27 @@ pub fn build_config(
     real_dns.sort();
     real_dns.dedup();
 
-    let mut rules: Vec<Value> = vec![json!({
-        "process_path": [
-            options.app_path.to_string_lossy(),
-            options.engine_path.to_string_lossy()
-        ],
-        "action": "route",
-        "outbound": "direct"
-    })];
+    // Rule order is load-bearing. Only Badban/sing-box themselves go
+    // direct first (API + proxy + local-resolver traffic); then DNS is
+    // hijacked/rejected BEFORE the private/LAN rule. beta.8 put the
+    // LAN rule first, so with the default allow_lan=true every DNS
+    // query to a private router resolver (192.168.1.1, the common
+    // case) bypassed hijack-dns entirely: no fake-IP, DNS leaked to
+    // the router/ISP and filtered/poisoned answers made sites fail
+    // while the direct proxy probe still reported "Connected". The
+    // Python original, beta.7 and Android all hijack before private.
+    let mut rules: Vec<Value> = vec![
+        json!({
+            "process_path": [
+                options.app_path.to_string_lossy(),
+                options.engine_path.to_string_lossy()
+            ],
+            "action": "route",
+            "outbound": "direct"
+        }),
+        json!({ "network": "udp", "port": 53, "action": "hijack-dns" }),
+        json!({ "network": "tcp", "port": 53, "action": "reject" }),
+    ];
     if options.allow_lan {
         rules.push(json!({
             "ip_is_private": true,
@@ -142,8 +155,6 @@ pub fn build_config(
             "outbound": "direct"
         }));
     }
-    rules.push(json!({ "network": "udp", "port": 53, "action": "hijack-dns" }));
-    rules.push(json!({ "network": "tcp", "port": 53, "action": "reject" }));
     rules.push(json!({ "ip_version": 6, "action": "reject" }));
     rules.push(json!({ "network": "udp", "action": "reject" }));
 
@@ -276,6 +287,33 @@ mod tests {
                 && r.get("network") == Some(&serde_json::json!("udp"))
         });
         assert!(udp_hijack, "UDP 53 must be hijacked");
+        // Regression (beta.8): hijack/TCP-53-reject must come BEFORE
+        // ip_is_private, or DNS to a private router resolver bypasses
+        // fake-IP entirely under the default allow_lan=true.
+        let hijack_pos = rules
+            .iter()
+            .position(|r| r.get("action") == Some(&json!("hijack-dns")))
+            .expect("hijack rule present");
+        let tcp53_pos = rules
+            .iter()
+            .position(|r| {
+                r.get("action") == Some(&json!("reject"))
+                    && r.get("network") == Some(&json!("tcp"))
+                    && r.get("port") == Some(&json!(53))
+            })
+            .expect("tcp 53 rule present");
+        let private_pos = rules
+            .iter()
+            .position(|r| r.get("ip_is_private") == Some(&json!(true)))
+            .expect("private rule present");
+        assert!(
+            hijack_pos < private_pos,
+            "hijack must precede private: {rules:?}"
+        );
+        assert!(
+            tcp53_pos < private_pos,
+            "TCP 53 reject must precede private: {rules:?}"
+        );
         assert_eq!(cfg["dns"]["servers"][1]["tag"], "dns-direct");
         assert_eq!(cfg["dns"]["servers"][1]["type"], "local");
         assert_eq!(cfg["dns"]["rules"][1]["server"], "dns-direct");

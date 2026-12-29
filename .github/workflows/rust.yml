@@ -122,37 +122,110 @@ jobs:
           }
           $exe = Get-Item "$stage/Badban.exe"
           Write-Host "Badban.exe size: $($exe.Length) bytes"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Badban-2.0.0-beta.8-portable-x64.zip" -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Badban-2.0.0-beta.9-portable-x64.zip" -Force
 
-      - name: Real engine startup smoke (DNS + TUN creation)
+      - name: Real tunnel traffic test (mock proxy, DNS + HTTP + HTTPS through TUN)
         run: |
           $ErrorActionPreference = "Stop"
+          # Shipped config shape, with only the proxy endpoint swapped
+          # for a local mock CONNECT proxy (no TLS, test creds from the
+          # golden fixture). Route/DNS/TUN rules stay exactly as
+          # generated. The mock's python.exe joins process_path direct
+          # so its egress bypasses the TUN like a remote proxy server;
+          # curl.exe / Resolve-DnsName are NOT in process_path, so
+          # their traffic is real "browser" traffic through the TUN.
           $cfg = Get-Content tests/golden_singbox_config.json -Raw | ConvertFrom-Json
           $stage = Resolve-Path "dist/Badban"
+          $pythonExe = (Get-Command python).Source
           $cfg.log.output = "$PWD\dist\smoke-engine.log"
           $cfg.experimental.cache_file.path = "$PWD\dist\smoke-cache.db"
-          $cfg.route.rules[0].process_path = @("$stage\Badban.exe", "$stage\engine\sing-box.exe")
+          $procRule = $cfg.route.rules | Where-Object { $_.PSObject.Properties.Name -contains "process_path" } | Select-Object -First 1
+          $procRule.process_path = @("$stage\Badban.exe", "$stage\engine\sing-box.exe", $pythonExe)
           $cfg.inbounds[0].interface_name = "BadbanSmoke"
+          $cfg.outbounds[0].server = "127.0.0.1"
+          $cfg.outbounds[0].server_port = 18080
+          $cfg.outbounds[0].PSObject.Properties.Remove("tls")
           $tmp = "$env:RUNNER_TEMP\badban-smoke-config.json"
           $json = $cfg | ConvertTo-Json -Depth 20
           [IO.File]::WriteAllText($tmp, $json, [Text.UTF8Encoding]::new($false))
-          $proc = Start-Process "$stage\engine\sing-box.exe" -ArgumentList "run","-c",$tmp `
-            -WorkingDirectory "$stage\engine" -PassThru `
-            -RedirectStandardError "$env:RUNNER_TEMP\sb-smoke-err.txt" `
-            -RedirectStandardOutput "$env:RUNNER_TEMP\sb-smoke-out.txt"
+          $mockLog = "$env:RUNNER_TEMP\mock-proxy.log"
+          $mockReady = "$env:RUNNER_TEMP\mock-proxy.ready"
+          Remove-Item $mockLog, $mockReady -ErrorAction SilentlyContinue
+          $mock = Start-Process $pythonExe -ArgumentList "scripts/mock_connect_proxy.py","18080",$mockLog,$mockReady -PassThru
+          $proc = $null
           try {
-            Start-Sleep -Seconds 8
-            if ($proc.HasExited) {
-              Get-Content "$env:RUNNER_TEMP\sb-smoke-err.txt" -ErrorAction SilentlyContinue
-              Get-Content "$env:RUNNER_TEMP\sb-smoke-out.txt" -ErrorAction SilentlyContinue
-              Get-Content "$PWD\dist\smoke-engine.log" -ErrorAction SilentlyContinue
-              throw "sing-box exited during startup smoke"
+            for ($i = 0; $i -lt 50 -and -not (Test-Path $mockReady); $i++) { Start-Sleep -Milliseconds 200 }
+            if (-not (Test-Path $mockReady)) { throw "mock proxy did not start" }
+            ipconfig /flushdns | Out-Null
+            $proc = Start-Process "$stage\engine\sing-box.exe" -ArgumentList "run","-c",$tmp `
+              -WorkingDirectory "$stage\engine" -PassThru `
+              -RedirectStandardError "$env:RUNNER_TEMP\sb-smoke-err.txt" `
+              -RedirectStandardOutput "$env:RUNNER_TEMP\sb-smoke-out.txt"
+            $adapter = $null
+            for ($i = 0; $i -lt 60; $i++) {
+              if ($proc.HasExited) { throw "sing-box exited during traffic test" }
+              $adapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "BadbanSmoke*" }
+              if ($adapter) { break }
+              Start-Sleep -Milliseconds 500
             }
-            $adapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "BadbanSmoke*" }
-            if (-not $adapter) { throw "TUN adapter not created during startup smoke" }
-            Write-Host "sing-box runtime startup smoke ok (TUN adapter present)"
+            if (-not $adapter) { throw "TUN adapter not created during traffic test" }
+            Start-Sleep -Seconds 3
+            Write-Host "TUN adapter present: $($adapter.Name)"
+
+            # 1) DNS hijack must win over the private/LAN rule: query a
+            #    NONEXISTENT private resolver (192.168.99.53, the home
+            #    router case). Only hijack-dns can answer, with a
+            #    fake-IP. beta.8 routed this direct and it timed out /
+            #    leaked to the router.
+            $dns = Resolve-DnsName example.com -Server 192.168.99.53 -Type A -DnsOnly -NoHostsFile
+            $fakeIp = ($dns | Where-Object { $_.IPAddress -like "198.18.*" -or $_.IPAddress -like "198.19.*" } | Select-Object -First 1).IPAddress
+            if (-not $fakeIp) { throw "DNS via private resolver did not return fake-IP: $($dns | Out-String)" }
+            Write-Host "DNS hijack ok: example.com -> $fakeIp (via 192.168.99.53)"
+
+            # 2) NCSI domain must resolve for real via dns-direct.
+            $ncsi = Resolve-DnsName www.msftconnecttest.com -Server 192.168.99.53 -Type A -DnsOnly -NoHostsFile
+            $ncsiIp = ($ncsi | Where-Object { $_.IPAddress } | Select-Object -First 1).IPAddress
+            if (-not $ncsiIp -or $ncsiIp -like "198.18.*" -or $ncsiIp -like "198.19.*") {
+              throw "NCSI real DNS via dns-direct failed: $($ncsi | Out-String)"
+            }
+            Write-Host "dns-direct ok: www.msftconnecttest.com -> $ncsiIp"
+
+            # 3) Real HTTP and HTTPS through TUN -> fake-IP -> proxy.
+            $http = & curl.exe -4 -sS -m 30 --resolve "example.com:80:$fakeIp" http://example.com/
+            if ($LASTEXITCODE -ne 0 -or ($http -join "`n") -notmatch "Example Domain") {
+              throw "HTTP through tunnel failed (exit $LASTEXITCODE): $http"
+            }
+            Write-Host "HTTP through tunnel ok"
+            $https = & curl.exe -4 -sS -m 30 --resolve "example.com:443:$fakeIp" https://example.com/
+            if ($LASTEXITCODE -ne 0 -or ($https -join "`n") -notmatch "Example Domain") {
+              throw "HTTPS through tunnel failed (exit $LASTEXITCODE): $https"
+            }
+            Write-Host "HTTPS through tunnel ok"
+
+            # 4) Ordinary system-DNS browsing path (no --resolve).
+            ipconfig /flushdns | Out-Null
+            $sys = & curl.exe -4 -sS -m 30 https://example.org/
+            if ($LASTEXITCODE -ne 0 -or ($sys -join "`n") -notmatch "Example Domain") {
+              throw "HTTPS via system DNS through tunnel failed (exit $LASTEXITCODE): $sys"
+            }
+            Write-Host "HTTPS via system DNS through tunnel ok"
+
+            # 5) Proof it went through the proxy, with auth, by domain.
+            $log = Get-Content $mockLog -Raw
+            Write-Host "mock proxy log:`n$log"
+            foreach ($want in @("CONNECT example.com:80 auth=ok", "CONNECT example.com:443 auth=ok", "CONNECT example.org:443 auth=ok")) {
+              if ($log -notmatch [regex]::Escape($want)) { throw "mock proxy log missing: $want" }
+            }
+            Write-Host "real tunnel traffic test ok (DNS + HTTP + HTTPS via mock proxy)"
+          } catch {
+            Write-Host "traffic test failed: $_"
+            Get-Content "$env:RUNNER_TEMP\sb-smoke-err.txt" -ErrorAction SilentlyContinue
+            Get-Content "$PWD\dist\smoke-engine.log" -ErrorAction SilentlyContinue
+            Get-Content $mockLog -ErrorAction SilentlyContinue
+            throw
           } finally {
-            if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+            if (-not $mock.HasExited) { Stop-Process -Id $mock.Id -Force }
             Start-Sleep -Seconds 2
             ipconfig /flushdns | Out-Null
           }
@@ -166,14 +239,14 @@ jobs:
       - name: Build NSIS installer
         run: |
           makensis /VERSION
-          makensis /DSTAGE_DIR="$PWD\dist\Badban" /DOUT_FILE="$PWD\dist\Badban-2.0.0-beta.8-setup-x64.exe" installer\windbro.nsi
+          makensis /DSTAGE_DIR="$PWD\dist\Badban" /DOUT_FILE="$PWD\dist\Badban-2.0.0-beta.9-setup-x64.exe" installer\windbro.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 
       - name: Smoke test silent install and uninstall
         run: |
           $ErrorActionPreference = "Stop"
           $installDir = Join-Path $env:RUNNER_TEMP "BadbanSmoke"
-          $setup = Resolve-Path "dist/Badban-2.0.0-beta.8-setup-x64.exe"
+          $setup = Resolve-Path "dist/Badban-2.0.0-beta.9-setup-x64.exe"
           $proc = Start-Process $setup -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "installer exited $($proc.ExitCode)" }
           foreach ($file in @("Badban.exe", "engine\sing-box.exe", "engine\libcronet.dll", "engine\wintun.dll", "uninstall.exe")) {
@@ -286,8 +359,8 @@ jobs:
         with:
           name: windbro-windows-x64
           path: |
-            dist/Badban-2.0.0-beta.8-setup-x64.exe
-            dist/Badban-2.0.0-beta.8-portable-x64.zip
+            dist/Badban-2.0.0-beta.9-setup-x64.exe
+            dist/Badban-2.0.0-beta.9-portable-x64.zip
             dist/SHA256SUMS
             dist/gui-screenshot.png
           if-no-files-found: error

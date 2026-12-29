@@ -1,5 +1,30 @@
 # Changelog
 
+## 2.0.0-beta.9 — DNS hijack order fix, real traffic test in CI
+
+- **DNS to a private router resolver is hijacked again.** beta.8
+  moved `hijack-dns` (and the TCP-53 reject) *after* the
+  `ip_is_private -> direct` LAN rule, so with the default
+  `allow_lan=true` every DNS query to a home-router resolver
+  (192.168.1.1, the common case) bypassed fake-IP entirely: DNS
+  leaked to the router/ISP and filtered/poisoned answers made
+  sites fail to open while the direct proxy probe still reported
+  "Connected". Rule order is now process_path direct (Badban /
+  sing-box only), then UDP-53 hijack, TCP-53 reject, then LAN
+  direct, IPv6 reject, UDP reject — the same order as the Python
+  original, beta.7 and Android. A unit test pins hijack/reject
+  before the private rule.
+- **CI now tests real traffic, not just TUN creation.** The
+  Windows workflow runs the shipped config shape against a local
+  mock CONNECT proxy and proves, from a non-bypassed process:
+  DNS via a nonexistent private resolver (192.168.99.53) returns
+  a fake-IP, the NCSI domain resolves for real via `dns-direct`,
+  HTTP and HTTPS to a fake-IP return real content, HTTPS via
+  ordinary system DNS works, and the mock log shows authenticated
+  `CONNECT example.com:80/443` + `example.org:443`. The beta.8
+  smoke only asserted the TUN adapter existed, which is how the
+  DNS order bug shipped green.
+
 ## 2.0.0-beta.8 — full lifecycle rewrite, real slider captcha, clean UI
 
 Fixes from real-world testing of beta.7 (login/captcha traps, connect never
