@@ -303,6 +303,7 @@ jobs:
           public static class Win32Shot {
             [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+            [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
             [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
           }
           "@
@@ -318,9 +319,22 @@ jobs:
                 if ($proc.MainWindowHandle -ne [IntPtr]::Zero) { $handle = $proc.MainWindowHandle; break }
               }
               if ($handle -eq [IntPtr]::Zero) { throw "demo $scene window never appeared" }
-              [void][Win32Shot]::SetForegroundWindow($handle)
-              Start-Sleep -Seconds 4
+              # The window sometimes starts minimized (16x16) on the
+              # runner; restore and wait for a real size instead of
+              # failing the whole release on a screenshot race.
               $rect = New-Object Win32Shot+RECT
+              $width = 0; $height = 0
+              for ($i = 0; $i -lt 40; $i++) {
+                [void][Win32Shot]::ShowWindow($handle, 9)
+                [void][Win32Shot]::SetForegroundWindow($handle)
+                Start-Sleep -Milliseconds 500
+                if ([Win32Shot]::GetWindowRect($handle, [ref]$rect)) {
+                  $width = $rect.Right - $rect.Left
+                  $height = $rect.Bottom - $rect.Top
+                  if ($width -ge 300 -and $height -ge 400) { break }
+                }
+              }
+              Start-Sleep -Seconds 2
               if (-not [Win32Shot]::GetWindowRect($handle, [ref]$rect)) { throw "GetWindowRect failed for $scene" }
               $width = $rect.Right - $rect.Left
               $height = $rect.Bottom - $rect.Top
