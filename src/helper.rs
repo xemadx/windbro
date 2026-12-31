@@ -1109,7 +1109,7 @@ impl Helper {
                     self.start_reverse_singbox(generation, &hostname, &creds, socks_port)?;
                     let pinned = ResolvedHost {
                         hostname: hostname.clone(),
-                        address: "127.0.0.1".parse().unwrap_or(IpAddr::from([127, 0, 0, 1])),
+                        address: IpAddr::from([127, 0, 0, 1]),
                     };
                     return self.finish_connected(
                         generation,

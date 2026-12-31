@@ -584,52 +584,11 @@ async fn socks_download_probe_inner(socks_port: u16, bytes: u64, use_tls: bool) 
     Ok((total as f64 * 8.0) / seconds / 1_000_000.0)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bridge_rejects_non_allowlisted_host() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        let host = ResolvedHost {
-            hostname: "evil.example.com".into(),
-            address: "203.0.113.10".parse().expect("ip"),
-        };
-        let creds = ProxyCreds {
-            username: "u".into(),
-            password: zeroize::Zeroizing::new("p".into()),
-        };
-        assert!(ConnectBridge::start(runtime.handle(), &host, creds).is_err());
-    }
-
-    #[test]
-    fn http_head_reader_stops_at_terminator() {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("runtime");
-        runtime.block_on(async {
-            let (mut writer, mut reader) = tokio::io::duplex(1024);
-            writer
-                .write_all(b"HTTP/1.1 200 OK\r\n\r\nTUNNEL-BYTES")
-                .await
-                .expect("write");
-            let head = read_http_head(&mut reader).await.expect("head");
-            assert_eq!(head, b"HTTP/1.1 200 OK\r\n\r\n");
-            let mut rest = [0_u8; 12];
-            reader.read_exact(&mut rest).await.expect("rest");
-            assert_eq!(&rest, b"TUNNEL-BYTES");
-        });
-    }
-}
-
-/// Reverse-chain probe: SOCKS5 (Aether) -> Windscribe HTTPS proxy
-/// (TLS + CONNECT with auth) -> probe endpoint. Returns the public
-/// IP seen through the whole chain, proving Aether first and
-/// Windscribe last before Badban reports Connected.
+/// Reverse-chain probe through Aether then Windscribe.
+///
+/// SOCKS5 (Aether) -> Windscribe HTTPS proxy (TLS + CONNECT with
+/// auth) -> probe endpoint. Returns the public IP seen through
+/// the whole chain, proving Aether first and Windscribe last.
 pub async fn socks_windscribe_probe(
     socks_port: u16,
     hostname: &str,
@@ -778,3 +737,46 @@ async fn socks_windscribe_probe_endpoint(
         .map(str::to_owned);
     Ok(ip)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bridge_rejects_non_allowlisted_host() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let host = ResolvedHost {
+            hostname: "evil.example.com".into(),
+            address: "203.0.113.10".parse().expect("ip"),
+        };
+        let creds = ProxyCreds {
+            username: "u".into(),
+            password: zeroize::Zeroizing::new("p".into()),
+        };
+        assert!(ConnectBridge::start(runtime.handle(), &host, creds).is_err());
+    }
+
+    #[test]
+    fn http_head_reader_stops_at_terminator() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let (mut writer, mut reader) = tokio::io::duplex(1024);
+            writer
+                .write_all(b"HTTP/1.1 200 OK\r\n\r\nTUNNEL-BYTES")
+                .await
+                .expect("write");
+            let head = read_http_head(&mut reader).await.expect("head");
+            assert_eq!(head, b"HTTP/1.1 200 OK\r\n\r\n");
+            let mut rest = [0_u8; 12];
+            reader.read_exact(&mut rest).await.expect("rest");
+            assert_eq!(&rest, b"TUNNEL-BYTES");
+        });
+    }
+}
+

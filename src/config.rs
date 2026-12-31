@@ -166,7 +166,8 @@ pub fn build_aether_config(socks_port: u16, options: &ConfigOptions) -> Result<V
     Ok(build_common(&outbounds, &real_dns, true, options))
 }
 
-/// Builds the sing-box configuration for the reverse chain:
+/// Builds the sing-box configuration for the reverse chain.
+///
 /// TUN -> Windscribe HTTPS proxy (detour) -> local Aether SOCKS5 ->
 /// WARP -> Windscribe proxy server -> internet. The proxy outbound
 /// dials through the Aether SOCKS5 by hostname, so the Windscribe
