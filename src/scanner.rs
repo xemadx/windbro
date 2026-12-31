@@ -25,8 +25,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Collect late candidates briefly after the best is known.
+/// Collect late candidates after the best is known: stop once a
+/// useful list exists, but never wait long for stragglers.
 const BEST_GRACE: Duration = Duration::from_millis(2500);
+const BEST_GRACE_MAX: Duration = Duration::from_secs(12);
+const BEST_GRACE_RESULTS: usize = 5;
 
 /// A free loopback TCP port for the core's SOCKS5 bind.
 pub fn free_port() -> Result<u16> {
@@ -169,9 +172,18 @@ pub fn scan(
             };
             guard.map(|at| at.elapsed())
         };
-        if best_elapsed.is_some_and(|elapsed| elapsed >= BEST_GRACE) {
-            kill_child(&mut child);
-            break;
+        if let Some(elapsed) = best_elapsed {
+            let count = {
+                let guard = match found.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                guard.len()
+            };
+            if elapsed >= BEST_GRACE_MAX || (elapsed >= BEST_GRACE && count >= BEST_GRACE_RESULTS) {
+                kill_child(&mut child);
+                break;
+            }
         }
         match child.try_wait() {
             Ok(Some(_status)) => break,

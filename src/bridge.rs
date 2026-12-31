@@ -474,12 +474,20 @@ async fn socks_udp_dns_probe_inner(socks_port: u16) -> Result<Duration> {
 /// endpoint). Returns megabits per second. Best-effort diagnostics:
 /// callers report the number, they do not gate connection on it.
 pub async fn socks_download_probe(socks_port: u16, timeout: Duration) -> Result<f64> {
-    tokio::time::timeout(timeout, Box::pin(socks_download_probe_inner(socks_port)))
+    // One retry with a smaller payload: slow/obfuscated carriers
+    // (gool) can drop the first speed connection early.
+    let attempt = async {
+        match socks_download_probe_inner(socks_port, 3_000_000).await {
+            Ok(mbps) => Ok(mbps),
+            Err(_) => socks_download_probe_inner(socks_port, 1_000_000).await,
+        }
+    };
+    tokio::time::timeout(timeout, Box::pin(attempt))
         .await
         .map_err(|_| Error::Engine("download probe timed out".into()))?
 }
 
-async fn socks_download_probe_inner(socks_port: u16) -> Result<f64> {
+async fn socks_download_probe_inner(socks_port: u16, bytes: u64) -> Result<f64> {
     let mut stream = TcpStream::connect(("127.0.0.1", socks_port))
         .await
         .map_err(|error| Error::Engine(format!("SOCKS5 connect failed: {error}")))?;
@@ -527,12 +535,13 @@ async fn socks_download_probe_inner(socks_port: u16) -> Result<f64> {
         .connect(server_name, stream)
         .await
         .map_err(|error| Error::Engine(format!("speed probe TLS failed: {error}")))?;
-    tls.write_all(
-        b"GET /__down?bytes=3000000 HTTP/1.1\r\nHost: speed.cloudflare.com\r\n\
-          User-Agent: Badban/2.0\r\nConnection: close\r\n\r\n",
-    )
-    .await
-    .map_err(|error| Error::io("speed probe request", error))?;
+    let request = format!(
+        "GET /__down?bytes={bytes} HTTP/1.1\r\nHost: speed.cloudflare.com\r\n\
+         User-Agent: Badban/2.0\r\nConnection: close\r\n\r\n"
+    );
+    tls.write_all(request.as_bytes())
+        .await
+        .map_err(|error| Error::io("speed probe request", error))?;
     tls.flush()
         .await
         .map_err(|error| Error::io("speed probe flush", error))?;
@@ -548,7 +557,7 @@ async fn socks_download_probe_inner(socks_port: u16) -> Result<f64> {
             break;
         }
         total += read as u64;
-        if total >= 3_100_000 {
+        if total >= bytes + 100_000 {
             break;
         }
     }

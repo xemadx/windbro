@@ -517,9 +517,17 @@ jobs:
 
       - name: Checksums
         run: |
-          $lines = Get-ChildItem dist -File | Sort-Object Name | ForEach-Object {
-            $hash = (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-            "$hash  $($_.Name)"
+          $names = @(
+            "Badban-2.0.0-beta.10-setup-x64.exe",
+            "Badban-2.0.0-beta.10-portable-x64.zip",
+            "protocol-results.txt",
+            "gui-screenshot.png"
+          )
+          $lines = $names | ForEach-Object {
+            $file = Join-Path dist $_
+            if (-not (Test-Path $file)) { throw "checksum target missing: $_" }
+            $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $_"
           }
           $lines | Set-Content dist/SHA256SUMS -Encoding ascii
           Get-Content dist/SHA256SUMS
@@ -562,8 +570,36 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create $env:GITHUB_REF_NAME dist/* dist/screenshots/*.png `
+          $notes = @(
+            "## Badban Windows $env:GITHUB_REF_NAME (beta)",
+            "",
+            "اپ کامل دوتبی: تب Aether پیش‌فرض (بدون حساب، MASQUE HTTP/2 و HTTP/3، WireGuard، gool، mim؛ بدون Tor/Psiphon) + تب Windscribe با حساب خودتان. اسکنر اندپوینت با هندشیک واقعی، اسکن خودکار هنگام اتصال، اولویت اندپوینت دستی، وایرگارد قوی و موتور هوشمند خودکار، حالت ترکیبی Windscribe+Aether برای UDP با fallback خودکار به TCP-only.",
+            "",
+            "Aether باینری رسمی دست‌نخورده v2.5.0 به‌صورت فرایند جدا (AGPL-3.0) با هش پین‌شده است؛ سورس: https://github.com/CluvexStudio/Aether و --tls-verify اجباری، ECH خاموش.",
+            "",
+            "### تست پروتکل‌ها در CI ویندوز (خروجی WARP + UDP واقعی + سرعت دانلود)",
+            "",
+            '```'
+          )
+          $notes += Get-Content dist/protocol-results.txt
+          $notes += @(
+            '```',
+            "",
+            "نصب تازه و ارتقا روی beta.9، ترافیک واقعی TUN از داخل Aether (DNS/HTTPS/UDP) و اسکرین‌شات همه حالت‌های UI در همین CI بررسی شده‌اند.",
+            "",
+            "### SHA-256",
+            "",
+            '```'
+          )
+          $notes += Get-Content dist/SHA256SUMS
+          $notes += @(
+            '```',
+            "",
+            "فایل‌ها امضای کد ندارند؛ ممکن است SmartScreen هشدار بدهد. روی beta.9 بدون حذف نصب کنید."
+          )
+          $notes | Set-Content dist/release-notes.md -Encoding utf8
+          gh release create $env:GITHUB_REF_NAME dist/Badban-2.0.0-beta.10-setup-x64.exe dist/Badban-2.0.0-beta.10-portable-x64.zip dist/SHA256SUMS dist/protocol-results.txt dist/gui-screenshot.png dist/screenshots/*.png `
             --repo $env:GITHUB_REPOSITORY `
             --title "Badban $env:GITHUB_REF_NAME" `
             --prerelease `
-            --generate-notes
+            --notes-file dist/release-notes.md
