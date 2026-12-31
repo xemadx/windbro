@@ -20,7 +20,10 @@ use base64::Engine as _;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
+
+trait AsyncReadWrite: AsyncRead + AsyncWrite {}
+impl<T: AsyncRead + AsyncWrite> AsyncReadWrite for T {}
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -474,20 +477,24 @@ async fn socks_udp_dns_probe_inner(socks_port: u16) -> Result<Duration> {
 /// endpoint). Returns megabits per second. Best-effort diagnostics:
 /// callers report the number, they do not gate connection on it.
 pub async fn socks_download_probe(socks_port: u16, timeout: Duration) -> Result<f64> {
-    // One retry with a smaller payload: slow/obfuscated carriers
-    // (gool) can drop the first speed connection early.
+    // Retries: smaller payload, then plain HTTP. Slow/obfuscated
+    // carriers (gool) can drop the TLS speed connection early while
+    // still carrying real traffic fine.
     let attempt = async {
-        match socks_download_probe_inner(socks_port, 3_000_000).await {
-            Ok(mbps) => Ok(mbps),
-            Err(_) => socks_download_probe_inner(socks_port, 1_000_000).await,
+        if let Ok(mbps) = socks_download_probe_inner(socks_port, 3_000_000, true).await {
+            return Ok(mbps);
         }
+        if let Ok(mbps) = socks_download_probe_inner(socks_port, 1_000_000, true).await {
+            return Ok(mbps);
+        }
+        socks_download_probe_inner(socks_port, 1_000_000, false).await
     };
     tokio::time::timeout(timeout, Box::pin(attempt))
         .await
         .map_err(|_| Error::Engine("download probe timed out".into()))?
 }
 
-async fn socks_download_probe_inner(socks_port: u16, bytes: u64) -> Result<f64> {
+async fn socks_download_probe_inner(socks_port: u16, bytes: u64, use_tls: bool) -> Result<f64> {
     let mut stream = TcpStream::connect(("127.0.0.1", socks_port))
         .await
         .map_err(|error| Error::Engine(format!("SOCKS5 connect failed: {error}")))?;
@@ -507,7 +514,8 @@ async fn socks_download_probe_inner(socks_port: u16, bytes: u64) -> Result<f64> 
         u8::try_from(host.len()).unwrap_or(0),
     ];
     request.extend_from_slice(host);
-    request.extend_from_slice(&443_u16.to_be_bytes());
+    let dest_port: u16 = if use_tls { 443 } else { 80 };
+    request.extend_from_slice(&dest_port.to_be_bytes());
     stream
         .write_all(&request)
         .await
@@ -527,14 +535,21 @@ async fn socks_download_probe_inner(socks_port: u16, bytes: u64) -> Result<f64> 
         _ => return Err(Error::Engine("SOCKS5 bad address type".into())),
     };
     let _ = read_exact(&mut stream, addr_len + 2).await?;
-    let connector = crate::ping::tls_connector()
-        .ok_or_else(|| Error::Engine("could not build probe TLS connector".into()))?;
-    let server_name = rustls::pki_types::ServerName::try_from("speed.cloudflare.com".to_owned())
-        .map_err(|_| Error::Validation("invalid probe hostname".into()))?;
-    let mut tls = connector
-        .connect(server_name, stream)
-        .await
-        .map_err(|error| Error::Engine(format!("speed probe TLS failed: {error}")))?;
+    let mut tls: std::pin::Pin<Box<dyn AsyncReadWrite + Send>> = if use_tls {
+        let connector = crate::ping::tls_connector()
+            .ok_or_else(|| Error::Engine("could not build probe TLS connector".into()))?;
+        let server_name =
+            rustls::pki_types::ServerName::try_from("speed.cloudflare.com".to_owned())
+                .map_err(|_| Error::Validation("invalid probe hostname".into()))?;
+        Box::pin(
+            connector
+                .connect(server_name, stream)
+                .await
+                .map_err(|error| Error::Engine(format!("speed probe TLS failed: {error}")))?,
+        )
+    } else {
+        Box::pin(stream)
+    };
     let request = format!(
         "GET /__down?bytes={bytes} HTTP/1.1\r\nHost: speed.cloudflare.com\r\n\
          User-Agent: Badban/2.0\r\nConnection: close\r\n\r\n"
