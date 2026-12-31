@@ -2858,11 +2858,14 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
                         input {
                             r#type: "checkbox",
                             checked: (s.allow_lan)(),
-                            onchange: move |evt: Event<FormData>| {
-                                let value = evt.checked();
-                                s.allow_lan.set(value);
-                                if let Some(service) = &service {
-                                    let _ = service.update_settings(|st| st.allow_lan = value);
+                            onchange: {
+                                let service = service.clone();
+                                move |evt: Event<FormData>| {
+                                    let value = evt.checked();
+                                    s.allow_lan.set(value);
+                                    if let Some(service) = &service {
+                                        let _ = service.update_settings(|st| st.allow_lan = value);
+                                    }
                                 }
                             },
                         }
