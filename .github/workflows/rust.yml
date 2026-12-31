@@ -358,6 +358,7 @@ jobs:
             [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT rect);
             [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
             [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+            [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint uFlags);
             [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
           }
           "@
@@ -389,9 +390,20 @@ jobs:
                 }
               }
               Start-Sleep -Seconds 2
-              if (-not [Win32Shot]::GetWindowRect($handle, [ref]$rect)) { throw "GetWindowRect failed for $scene" }
-              $width = $rect.Right - $rect.Left
-              $height = $rect.Bottom - $rect.Top
+              # The runner can re-minimize the window during the
+              # settle wait; force a real size/position and re-check
+              # instead of failing the release on a screenshot race.
+              for ($i = 0; $i -lt 20; $i++) {
+                [void][Win32Shot]::ShowWindow($handle, 9)
+                [void][Win32Shot]::SetWindowPos($handle, [IntPtr]::Zero, 40, 40, 496, 788, 0x0040)
+                [void][Win32Shot]::SetForegroundWindow($handle)
+                Start-Sleep -Milliseconds 500
+                if ([Win32Shot]::GetWindowRect($handle, [ref]$rect)) {
+                  $width = $rect.Right - $rect.Left
+                  $height = $rect.Bottom - $rect.Top
+                  if ($width -ge 300 -and $height -ge 400) { break }
+                }
+              }
               if ($width -lt 300 -or $height -lt 400) { throw "demo $scene window too small: ${width}x${height}" }
               $workBottom = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea.Bottom
               $captureHeight = [Math]::Min($height, $workBottom - $rect.Top)
