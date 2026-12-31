@@ -2018,7 +2018,7 @@ const fn protocol_desc(protocol: AetherProtocol, lang: Language) -> &'static str
     }
 }
 
-fn aether_tab_view(mut s: UiSignals, lang: Language) -> Element {
+fn aether_tab_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Element {
     let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
     let state = (s.status)()
         .as_ref()
@@ -2039,7 +2039,7 @@ fn aether_tab_view(mut s: UiSignals, lang: Language) -> Element {
                 for protocol in AetherProtocol::ALL {
                     {
                         let selected = (s.protocol)() == protocol;
-                        let service_row = service.clone();
+                        let service_row = service.cloned();
                         rsx! {
                             div {
                                 key: "{protocol.key()}",
@@ -2733,7 +2733,7 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
         }
 
         if (s.tab)() == Tab::Aether {
-            {aether_tab_view(s, lang)}
+            {aether_tab_view(s, lang, service.as_ref())}
         } else if (s.session)().is_none() {
             {login_view(s, lang, service.clone())}
         } else {
