@@ -47,3 +47,34 @@ fn aether_config_matches_golden_fixture() {
             .expect("golden json");
     assert_eq!(actual, golden);
 }
+
+#[test]
+fn reverse_config_matches_golden_fixture() {
+    let creds = ProxyCreds {
+        username: "user".into(),
+        password: Zeroizing::new("secret".into()),
+    };
+    let options = ConfigOptions {
+        app_path: PathBuf::from(r"C:\Program Files\WindBro\WindBro.exe"),
+        engine_path: PathBuf::from(r"C:\Program Files\WindBro\engine\sing-box.exe"),
+        aether_path: Some(PathBuf::from(r"C:\Program Files\WindBro\engine\aether.exe")),
+        allow_lan: true,
+        log_path: PathBuf::from(r"C:\ProgramData\WindBro\engine.log"),
+        cache_path: PathBuf::from(r"C:\ProgramData\WindBro\cache.db"),
+    };
+    let actual = windbro::config::build_reverse_config(
+        "ams-001.windscribe.com",
+        &creds,
+        1819,
+        &options,
+    )
+    .expect("reverse config");
+    // Chain order is the feature: proxy detours through Aether.
+    assert_eq!(actual["outbounds"][0]["detour"], "aether");
+    assert_eq!(actual["outbounds"][1]["tag"], "aether");
+    assert_eq!(actual["route"]["final"], "proxy");
+    let golden: serde_json::Value =
+        serde_json::from_str(include_str!("golden_reverse_singbox_config.json"))
+            .expect("golden json");
+    assert_eq!(actual, golden);
+}

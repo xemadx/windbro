@@ -166,6 +166,64 @@ pub fn build_aether_config(socks_port: u16, options: &ConfigOptions) -> Result<V
     Ok(build_common(&outbounds, &real_dns, true, options))
 }
 
+/// Builds the sing-box configuration for the reverse chain:
+/// TUN -> Windscribe HTTPS proxy (detour) -> local Aether SOCKS5 ->
+/// WARP -> Windscribe proxy server -> internet. The proxy outbound
+/// dials through the Aether SOCKS5 by hostname, so the Windscribe
+/// server name is resolved inside the Aether tunnel and the final
+/// exit is Windscribe. UDP is rejected (TCP-only final leg).
+pub fn build_reverse_config(
+    hostname: &str,
+    creds: &ProxyCreds,
+    socks_port: u16,
+    options: &ConfigOptions,
+) -> Result<Value> {
+    if creds.username.is_empty() || creds.password.is_empty() {
+        return Err(Error::Validation("proxy credentials are empty".into()));
+    }
+    if socks_port == 0 {
+        return Err(Error::Validation("invalid Aether SOCKS5 port".into()));
+    }
+    if options.aether_path.is_none() {
+        return Err(Error::Validation(
+            "reverse config requires the Aether executable path".into(),
+        ));
+    }
+    let hostname = validate_proxy_hostname(hostname)?;
+    let outbounds = vec![
+        json!({
+            "type": "http",
+            "tag": "proxy",
+            "server": hostname,
+            "server_port": 443,
+            "username": creds.username,
+            "password": creds.password.as_str(),
+            "tls": { "enabled": true, "server_name": hostname },
+            "detour": "aether",
+            "connect_timeout": "12s",
+            "tcp_keep_alive": "30s",
+            "tcp_keep_alive_interval": "15s"
+        }),
+        json!({
+            "type": "socks",
+            "tag": "aether",
+            "server": "127.0.0.1",
+            "server_port": socks_port,
+            "version": "5",
+            "connect_timeout": "8s",
+            "tcp_keep_alive": "30s",
+            "tcp_keep_alive_interval": "15s"
+        }),
+        json!({ "type": "direct", "tag": "direct" }),
+    ];
+    let mut real_dns: Vec<String> = vec![parent_domain(&hostname)];
+    real_dns.push("msftncsi.com".into());
+    real_dns.push("msftconnecttest.com".into());
+    real_dns.sort();
+    real_dns.dedup();
+    Ok(build_common(&outbounds, &real_dns, false, options))
+}
+
 fn build_common(
     outbounds: &[Value],
     real_dns: &[String],

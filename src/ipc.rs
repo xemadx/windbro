@@ -59,6 +59,23 @@ pub enum ConnectPlan {
         /// Proxy credentials fetched by the UI from the API.
         creds: ProxyCreds,
     },
+    /// Reverse chain (Aether tab, signed-in account only): Aether
+    /// connects first with the selected protocol, then the pinned
+    /// Windscribe HTTPS proxy rides on top of it through the Aether
+    /// SOCKS5. Final exit is Windscribe; UDP is rejected because
+    /// the last leg is the TCP-only HTTPS proxy.
+    Reverse {
+        /// Selected Aether protocol.
+        protocol: AetherProtocol,
+        /// Smart/strong attempt ladder, winner first.
+        attempts: Vec<Attempt>,
+        /// Strong WireGuard chain.
+        strong_wireguard: bool,
+        /// Allowlisted proxy hostnames, best first.
+        hostnames: Vec<String>,
+        /// Proxy credentials fetched by the UI from the API.
+        creds: ProxyCreds,
+    },
 }
 
 /// Requests the UI may send to the helper.

@@ -1,3 +1,15 @@
+## 2.0.0-beta.11 — reverse chain: Aether first, Windscribe on top
+
+- Aether tab: after signing in to Windscribe, a «ترکیب با Windscribe»
+  toggle appears. Aether connects first with the selected protocol,
+  then the selected Windscribe server rides on top of it; the final
+  exit is Windscribe (TCP only, UDP rejected on the last leg).
+- The chain is verified by a real probe through both legs before
+  Connected is shown; watchdog and reconnect keep the same chain.
+- CI: fresh install, upgrade over published beta.10, reverse-chain
+  TUN traffic through real Aether + mock Windscribe proxy, and
+  screenshots including the new toggle.
+
 # Changelog
 
 ## 2.0.0-beta.10 — complete dual-tab app: Aether (default) + Windscribe

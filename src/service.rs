@@ -401,7 +401,7 @@ impl Service {
     /// Direct Aether connect (default tab, no account): auto-scan
     /// when no manual endpoint is saved, manual priority otherwise,
     /// then the smart/strong attempt ladder in the helper.
-    pub async fn connect_aether(&self) -> Result<HelperStatus> {
+    pub async fn connect_aether(&self, server: Option<DataCenter>) -> Result<HelperStatus> {
         let epoch = self.core.connect_epoch.load(Ordering::SeqCst);
         let settings = self.settings();
         let protocol = AetherProtocol::from_key(&settings.aether_protocol);
@@ -479,6 +479,63 @@ impl Service {
             manual.as_deref(),
             protocol,
         );
+        // Reverse chain (Aether tab button, signed-in only): Aether
+        // first, then the selected Windscribe server on top.
+        if settings.aether_windscribe_combined {
+            let server = server.ok_or_else(|| {
+                Error::Validation(
+                    "reverse chain needs a signed-in Windscribe account and a selected server"
+                        .into(),
+                )
+            })?;
+            let hash = self
+                .stored_session()
+                .ok_or_else(|| Error::Validation("not signed in".into()))?;
+            let hostnames = server.hostnames();
+            let ping_fut = {
+                let hostnames = hostnames.clone();
+                async move {
+                    tokio::time::timeout(
+                        Duration::from_millis(3500),
+                        crate::ping::ping_many(hostnames.clone()),
+                    )
+                    .await
+                    .unwrap_or_else(|_| vec![None; hostnames.len()])
+                }
+            };
+            let (creds, pings) = tokio::join!(self.api.get_credentials(&hash), ping_fut);
+            let creds = creds?;
+            if self.core.connect_epoch.load(Ordering::SeqCst) != epoch {
+                return Ok(disconnected_status());
+            }
+            let hostnames = crate::ping::order_hosts_by_ping(hostnames, &pings);
+            let label = format!(
+                "Aether {} → Windscribe {} — {}",
+                protocol.label(),
+                server.country_name,
+                server.display_name()
+            );
+            let status = self
+                .send_plan(
+                    ConnectPlan::Reverse {
+                        protocol,
+                        attempts,
+                        strong_wireguard: strong,
+                        hostnames,
+                        creds,
+                    },
+                    label,
+                    epoch,
+                )
+                .await?;
+            let _ = self.update_settings(|settings| {
+                settings.last_server_id = Some(server.id);
+                settings.recent.retain(|id| *id != server.id);
+                settings.recent.insert(0, server.id);
+                settings.recent.truncate(10);
+            });
+            return Ok(status);
+        }
         let label = format!("Aether · {}", protocol.label());
         self.send_plan(
             ConnectPlan::Aether {

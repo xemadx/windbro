@@ -625,3 +625,156 @@ mod tests {
         });
     }
 }
+
+/// Reverse-chain probe: SOCKS5 (Aether) -> Windscribe HTTPS proxy
+/// (TLS + CONNECT with auth) -> probe endpoint. Returns the public
+/// IP seen through the whole chain, proving Aether first and
+/// Windscribe last before Badban reports Connected.
+pub async fn socks_windscribe_probe(
+    socks_port: u16,
+    hostname: &str,
+    creds: &ProxyCreds,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    tokio::time::timeout(
+        timeout,
+        socks_windscribe_probe_inner(socks_port, hostname, creds),
+    )
+    .await
+    .map_err(|_| Error::Engine("reverse chain probe timed out".into()))?
+}
+
+async fn socks_windscribe_probe_inner(
+    socks_port: u16,
+    hostname: &str,
+    creds: &ProxyCreds,
+) -> Result<Option<String>> {
+    let hostname = validate_proxy_hostname(hostname)?;
+    let mut last_error: Option<Error> = None;
+    for endpoint in ["api.ipify.org", "checkip.amazonaws.com"] {
+        match socks_windscribe_probe_endpoint(socks_port, &hostname, creds, endpoint).await {
+            Ok(ip) => return Ok(ip),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    Err(last_error.unwrap_or_else(|| Error::Engine("reverse chain probe failed".into())))
+}
+
+async fn socks5_connect(socks_port: u16, host: &str, port: u16) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect(("127.0.0.1", socks_port))
+        .await
+        .map_err(|e| Error::Engine(format!("Aether SOCKS5 connect failed: {e}")))?;
+    let _ = stream.set_nodelay(true);
+    stream
+        .write_all(&[0x05, 0x01, 0x00])
+        .await
+        .map_err(|e| Error::io("SOCKS5 greeting", e))?;
+    if read_exact(&mut stream, 2).await? != [0x05, 0x00] {
+        return Err(Error::Engine("Aether SOCKS5 greeting refused".into()));
+    }
+    let host_bytes = host.as_bytes();
+    let mut request = vec![
+        0x05,
+        0x01,
+        0x00,
+        0x03,
+        u8::try_from(host_bytes.len())
+            .map_err(|_| Error::Validation("SOCKS5 host too long".into()))?,
+    ];
+    request.extend_from_slice(host_bytes);
+    request.extend_from_slice(&port.to_be_bytes());
+    stream
+        .write_all(&request)
+        .await
+        .map_err(|e| Error::io("SOCKS5 CONNECT", e))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| Error::io("SOCKS5 CONNECT flush", e))?;
+    let head = read_exact(&mut stream, 4).await?;
+    if head[0] != 0x05 || head[1] != 0x00 {
+        return Err(Error::Engine(format!(
+            "Aether SOCKS5 CONNECT refused (code {})",
+            head[1]
+        )));
+    }
+    let addr_len = match head[3] {
+        0x01 => 4,
+        0x04 => 16,
+        0x03 => usize::from(read_exact(&mut stream, 1).await?[0]),
+        _ => return Err(Error::Engine("Aether SOCKS5 bad address type".into())),
+    };
+    let _ = read_exact(&mut stream, addr_len + 2).await?;
+    Ok(stream)
+}
+
+async fn socks_windscribe_probe_endpoint(
+    socks_port: u16,
+    hostname: &str,
+    creds: &ProxyCreds,
+    endpoint: &str,
+) -> Result<Option<String>> {
+    let connector = crate::ping::tls_connector()
+        .ok_or_else(|| Error::Engine("could not build probe TLS connector".into()))?;
+    let stream = socks5_connect(socks_port, hostname, 443).await?;
+    let proxy_name = rustls::pki_types::ServerName::try_from(hostname.to_owned())
+        .map_err(|_| Error::Validation("invalid proxy hostname".into()))?;
+    let mut tls = connector
+        .connect(proxy_name, stream)
+        .await
+        .map_err(|e| Error::Engine(format!("reverse proxy TLS handshake failed: {e}")))?;
+    let request = crate::watchdog::connect_request(endpoint, &creds.username, &creds.password);
+    tls.write_all(request.as_bytes())
+        .await
+        .map_err(|e| Error::io("reverse proxy CONNECT write", e))?;
+    tls.flush()
+        .await
+        .map_err(|e| Error::io("reverse proxy CONNECT flush", e))?;
+    let head = read_http_head(&mut tls).await?;
+    let status = crate::watchdog::parse_http_status(&head)
+        .ok_or_else(|| Error::Engine("reverse proxy CONNECT response was not HTTP".into()))?;
+    if status != 200 {
+        return Err(Error::Engine(format!(
+            "reverse proxy CONNECT returned HTTP {status}"
+        )));
+    }
+    let endpoint_name = rustls::pki_types::ServerName::try_from(endpoint.to_owned())
+        .map_err(|_| Error::Validation("invalid probe endpoint".into()))?;
+    let mut inner = connector
+        .connect(endpoint_name, tls)
+        .await
+        .map_err(|e| Error::Engine(format!("probe endpoint TLS failed: {e}")))?;
+    let path = if endpoint == "api.ipify.org" {
+        "/?format=json"
+    } else {
+        "/"
+    };
+    inner
+        .write_all(
+            format!(
+                "GET {path} HTTP/1.1\r\nHost: {endpoint}\r\nUser-Agent: Badban/2.0\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .map_err(|e| Error::io("probe request write", e))?;
+    inner
+        .flush()
+        .await
+        .map_err(|e| Error::io("probe request flush", e))?;
+    let mut response = Vec::new();
+    inner
+        .take(8192)
+        .read_to_end(&mut response)
+        .await
+        .map_err(|e| Error::io("probe response read", e))?;
+    let text = String::from_utf8_lossy(&response);
+    let body = text
+        .split_once("\r\n\r\n")
+        .map_or_else(|| text.as_ref(), |(_, body)| body);
+    let ip = body
+        .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .find(|part| part.parse::<std::net::Ipv4Addr>().is_ok())
+        .map(str::to_owned);
+    Ok(ip)
+}

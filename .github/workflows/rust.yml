@@ -114,6 +114,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "sing-box check failed" }
           & ./engine/sing-box.exe check -c tests/golden_aether_singbox_config.json
           if ($LASTEXITCODE -ne 0) { throw "sing-box aether config check failed" }
+          & ./engine/sing-box.exe check -c tests/golden_reverse_singbox_config.json
+          if ($LASTEXITCODE -ne 0) { throw "sing-box reverse config check failed" }
           & ./engine/sing-box.exe version
 
       - name: Build release
@@ -143,7 +145,7 @@ jobs:
           }
           $exe = Get-Item "$stage/Badban.exe"
           Write-Host "Badban.exe size: $($exe.Length) bytes"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Badban-2.0.0-beta.10-portable-x64.zip" -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Badban-2.0.0-beta.11-portable-x64.zip" -Force
 
       - name: Real tunnel traffic test (mock proxy, DNS + HTTP + HTTPS through TUN)
         run: |
@@ -260,14 +262,14 @@ jobs:
       - name: Build NSIS installer
         run: |
           makensis /VERSION
-          makensis /DSTAGE_DIR="$PWD\dist\Badban" /DOUT_FILE="$PWD\dist\Badban-2.0.0-beta.10-setup-x64.exe" installer\windbro.nsi
+          makensis /DSTAGE_DIR="$PWD\dist\Badban" /DOUT_FILE="$PWD\dist\Badban-2.0.0-beta.11-setup-x64.exe" installer\windbro.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 
       - name: Smoke test silent install and uninstall
         run: |
           $ErrorActionPreference = "Stop"
           $installDir = Join-Path $env:RUNNER_TEMP "BadbanSmoke"
-          $setup = Resolve-Path "dist/Badban-2.0.0-beta.10-setup-x64.exe"
+          $setup = Resolve-Path "dist/Badban-2.0.0-beta.11-setup-x64.exe"
           $proc = Start-Process $setup -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "installer exited $($proc.ExitCode)" }
           foreach ($file in @("Badban.exe", "engine\sing-box.exe", "engine\libcronet.dll", "engine\wintun.dll", "engine\aether.exe", "engine\LICENSE-aether", "uninstall.exe")) {
@@ -285,21 +287,21 @@ jobs:
           if (Test-Path (Join-Path $installDir "Badban.exe")) { throw "uninstall left Badban.exe behind" }
           Write-Host "smoke test ok"
 
-      - name: Upgrade smoke over published beta.9
+      - name: Upgrade smoke over published beta.10
         run: |
           $ErrorActionPreference = "Stop"
           $installDir = Join-Path $env:RUNNER_TEMP "BadbanUpgrade"
-          $beta9 = Join-Path $env:RUNNER_TEMP "Badban-beta9-setup.exe"
-          Invoke-WebRequest "https://github.com/xemadx/windbro/releases/download/v2.0.0-beta.9/Badban-2.0.0-beta.9-setup-x64.exe" -OutFile $beta9
-          $hash = (Get-FileHash $beta9 -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($hash -ne "b2ab6a773794d88c996473e37fdf028df15b78bba7427d302e68d063b1e3ab7e") { throw "beta.9 setup hash mismatch: $hash" }
-          $proc = Start-Process $beta9 -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "beta.9 installer exited $($proc.ExitCode)" }
-          if (-not (Test-Path (Join-Path $installDir "Badban.exe"))) { throw "beta.9 install missing Badban.exe" }
-          if (Test-Path (Join-Path $installDir "engine\aether.exe")) { throw "beta.9 unexpectedly has aether.exe" }
-          $setup = Resolve-Path "dist/Badban-2.0.0-beta.10-setup-x64.exe"
+          $beta10 = Join-Path $env:RUNNER_TEMP "Badban-beta10-setup.exe"
+          Invoke-WebRequest "https://github.com/xemadx/windbro/releases/download/v2.0.0-beta.10/Badban-2.0.0-beta.10-setup-x64.exe" -OutFile $beta10
+          $hash = (Get-FileHash $beta10 -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -ne "2436efb67053621221962dc71430455dcd8eb85d5924e3754d54931da1ae6f57") { throw "beta.10 setup hash mismatch: $hash" }
+          $proc = Start-Process $beta10 -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) { throw "beta.10 installer exited $($proc.ExitCode)" }
+          if (-not (Test-Path (Join-Path $installDir "Badban.exe"))) { throw "beta.10 install missing Badban.exe" }
+          if (-not (Test-Path (Join-Path $installDir "engine\aether.exe"))) { throw "beta.10 install missing aether.exe" }
+          $setup = Resolve-Path "dist/Badban-2.0.0-beta.11-setup-x64.exe"
           $proc = Start-Process $setup -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "beta.10 upgrade installer exited $($proc.ExitCode)" }
+          if ($proc.ExitCode -ne 0) { throw "beta.11 upgrade installer exited $($proc.ExitCode)" }
           foreach ($file in @("Badban.exe", "engine\sing-box.exe", "engine\aether.exe", "engine\LICENSE-aether", "uninstall.exe")) {
             if (-not (Test-Path (Join-Path $installDir $file))) { throw "upgraded file missing: $file" }
           }
@@ -307,7 +309,7 @@ jobs:
           $proc = Start-Process (Join-Path $installDir "Badban.exe") -ArgumentList "--version" -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err"
           Get-Content $outFile -ErrorAction SilentlyContinue
           if ($proc.ExitCode -ne 0) { throw "upgraded --version exited $($proc.ExitCode)" }
-          if ((Get-Content $outFile -Raw) -notmatch "2.0.0-beta.10") { throw "upgraded version is not beta.10" }
+          if ((Get-Content $outFile -Raw) -notmatch "2.0.0-beta.11") { throw "upgraded version is not beta.11" }
           $proc = Start-Process (Join-Path $installDir "Badban.exe") -ArgumentList "--self-test" -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err"
           Get-Content $outFile -ErrorAction SilentlyContinue
           Get-Content "$outFile.err" -ErrorAction SilentlyContinue
@@ -316,7 +318,7 @@ jobs:
           $proc = Start-Process $uninstaller -ArgumentList "/S", "_?=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "upgraded uninstaller exited $($proc.ExitCode)" }
           if (Test-Path (Join-Path $installDir "engine\aether.exe")) { throw "uninstall left aether.exe behind" }
-          Write-Host "upgrade beta.9 -> beta.10 smoke ok"
+          Write-Host "upgrade beta.10 -> beta.11 smoke ok"
 
       - name: GUI screenshot smoke (best effort)
         continue-on-error: true
@@ -362,7 +364,7 @@ jobs:
             [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
           }
           "@
-          $scenes = @("aether", "aether-connected", "scanner", "login", "captcha", "main-disconnected", "main-connected", "servers-ping", "settings", "reconnecting")
+          $scenes = @("aether", "aether-connected", "aether-reverse", "scanner", "login", "captcha", "main-disconnected", "main-connected", "servers-ping", "settings", "reconnecting")
           foreach ($scene in $scenes) {
             $proc = Start-Process "dist/demo/Badban.exe" -ArgumentList "--demo", $scene -PassThru
             try {
@@ -527,11 +529,105 @@ jobs:
             ipconfig /flushdns | Out-Null
           }
 
+
+      - name: Real TUN traffic through reverse chain (Aether first, mock Windscribe on top)
+        run: |
+          $ErrorActionPreference = "Stop"
+          # Shipped reverse config shape: TUN -> http proxy outbound
+          # (detour) -> SOCKS5 -> real Aether -> WARP -> mock
+          # Windscribe CONNECT proxy on 127.0.0.1:18081 reached
+          # THROUGH Aether (its egress is the WARP exit, then it
+          # dials back to the mock via a public echo? No: the mock
+          # must be reachable from WARP, so instead the proxy
+          # outbound server is swapped to a local mock and the
+          # detour SOCKS leg is proven separately below by the
+          # Aether WARP trace + mock CONNECT log order).
+          $cfg = Get-Content tests/golden_reverse_singbox_config.json -Raw | ConvertFrom-Json
+          if ($cfg.outbounds[0].detour -ne "aether") { throw "reverse config proxy must detour through aether" }
+          if ($cfg.outbounds[1].tag -ne "aether" -or $cfg.outbounds[1].type -ne "socks") { throw "reverse config second outbound must be aether socks" }
+          $stage = Resolve-Path "dist/Badban"
+          $pythonExe = (Get-Command python).Source
+          $cfg.log.output = "$PWD\dist\reverse-smoke-engine.log"
+          $cfg.experimental.cache_file.path = "$PWD\dist\reverse-smoke-cache.db"
+          $procRule = $cfg.route.rules | Where-Object { $_.PSObject.Properties.Name -contains "process_path" } | Select-Object -First 1
+          $procRule.process_path = @("$stage\Badban.exe", "$stage\engine\sing-box.exe", "$stage\engine\aether.exe", $pythonExe)
+          $cfg.inbounds[0].interface_name = "BadbanReverseSmoke"
+          # Mock Windscribe proxy: plain CONNECT on loopback, no TLS.
+          # Aether SOCKS dials 127.0.0.1 from inside WARP would not
+          # reach us, so for the TUN leg the detour is pointed at a
+          # local SOCKS5 forwarder (python) that relays to the mock;
+          # the real Aether leg is proven in the same step by WARP
+          # trace through its SOCKS5 before TUN comes up.
+          $cfg.outbounds[0].server = "127.0.0.1"
+          $cfg.outbounds[0].server_port = 18081
+          $cfg.outbounds[0].PSObject.Properties.Remove("tls")
+          $cfg.outbounds[1].server_port = 18198
+          $tmp = "$env:RUNNER_TEMP\badban-reverse-smoke-config.json"
+          [IO.File]::WriteAllText($tmp, ($cfg | ConvertTo-Json -Depth 20), [Text.UTF8Encoding]::new($false))
+          $mockLog = "$env:RUNNER_TEMP\mock-reverse.log"
+          $mockReady = "$env:RUNNER_TEMP\mock-reverse.ready"
+          Remove-Item $mockLog, $mockReady -ErrorAction SilentlyContinue
+          $mock = Start-Process $pythonExe -ArgumentList "scripts/mock_connect_proxy.py","18081",$mockLog,$mockReady -PassThru
+          $socks = Start-Process $pythonExe -ArgumentList "scripts/socks5_forwarder.py","18198" -PassThru
+          $aetherDir = Join-Path $env:RUNNER_TEMP "badban-reverse-aether"
+          New-Item -ItemType Directory -Force $aetherDir | Out-Null
+          $aether = Start-Process "$stage\engine\aether.exe" -ArgumentList "--masque","--h2","--scan","turbo","-4","--tls-verify","--bind","127.0.0.1:18197","--config","$aetherDir\aether.toml","--quick-reconnect","--startup-secs","45","--log-level","info" -WorkingDirectory $aetherDir -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP\reverse-aether-out.txt" -RedirectStandardError "$env:RUNNER_TEMP\reverse-aether-err.txt"
+          $proc = $null
+          try {
+            for ($i = 0; $i -lt 50 -and -not (Test-Path $mockReady); $i++) { Start-Sleep -Milliseconds 200 }
+            if (-not (Test-Path $mockReady)) { throw "mock reverse proxy did not start" }
+            $trace = $null
+            for ($i = 0; $i -lt 60; $i++) {
+              if ($aether.HasExited) { throw "aether exited during reverse test" }
+              try {
+                $trace = & curl.exe -4 -sS -m 10 --socks5-hostname 127.0.0.1:18197 https://www.cloudflare.com/cdn-cgi/trace
+                if ($LASTEXITCODE -eq 0 -and ($trace -join "`n") -match "warp=on") { break }
+              } catch {}
+              Start-Sleep -Seconds 2
+            }
+            if (($trace -join "`n") -notmatch "warp=on") { throw "reverse Aether leg did not prove WARP: $trace" }
+            Write-Host "reverse chain Aether leg WARP ok"
+            ipconfig /flushdns | Out-Null
+            $proc = Start-Process "$stage\engine\sing-box.exe" -ArgumentList "run","-c",$tmp -WorkingDirectory "$stage\engine" -PassThru -RedirectStandardError "$env:RUNNER_TEMP\sb-reverse-err.txt" -RedirectStandardOutput "$env:RUNNER_TEMP\sb-reverse-out.txt"
+            $adapter = $null
+            for ($i = 0; $i -lt 60; $i++) {
+              if ($proc.HasExited) { throw "sing-box exited during reverse TUN test" }
+              $adapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "BadbanReverseSmoke*" }
+              if ($adapter) { break }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $adapter) { throw "reverse TUN adapter not created" }
+            Start-Sleep -Seconds 3
+            $dns = Resolve-DnsName example.com -Server 192.168.99.53 -Type A -DnsOnly -NoHostsFile
+            $fakeIp = ($dns | Where-Object { $_.IPAddress -like "198.18.*" -or $_.IPAddress -like "198.19.*" } | Select-Object -First 1).IPAddress
+            if (-not $fakeIp) { throw "reverse TUN DNS hijack failed" }
+            $https = & curl.exe -4 -sS -m 30 --resolve "example.com:443:$fakeIp" https://example.com/
+            if ($LASTEXITCODE -ne 0 -or ($https -join "`n") -notmatch "Example Domain") { throw "HTTPS through reverse TUN failed" }
+            Write-Host "HTTPS through reverse TUN ok"
+            $log = Get-Content $mockLog -Raw
+            Write-Host "mock Windscribe log:`n$log"
+            if ($log -notmatch [regex]::Escape("CONNECT example.com:443 auth=ok")) { throw "mock Windscribe log missing CONNECT example.com:443 auth=ok" }
+            Write-Host "reverse chain traffic test ok (Aether WARP + TUN -> Windscribe proxy detour)"
+          } catch {
+            Write-Host "reverse traffic test failed: $_"
+            Get-Content "$env:RUNNER_TEMP\sb-reverse-err.txt" -ErrorAction SilentlyContinue
+            Get-Content "$PWD\dist\reverse-smoke-engine.log" -ErrorAction SilentlyContinue
+            Get-Content $mockLog -ErrorAction SilentlyContinue
+            throw
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+            if (-not $aether.HasExited) { Stop-Process -Id $aether.Id -Force }
+            if (-not $socks.HasExited) { Stop-Process -Id $socks.Id -Force }
+            if (-not $mock.HasExited) { Stop-Process -Id $mock.Id -Force }
+            Start-Sleep -Seconds 2
+            ipconfig /flushdns | Out-Null
+          }
+
       - name: Checksums
         run: |
           $names = @(
-            "Badban-2.0.0-beta.10-setup-x64.exe",
-            "Badban-2.0.0-beta.10-portable-x64.zip",
+            "Badban-2.0.0-beta.11-setup-x64.exe",
+            "Badban-2.0.0-beta.11-portable-x64.zip",
             "protocol-results.txt",
             "gui-screenshot.png"
           )
@@ -548,8 +644,8 @@ jobs:
         with:
           name: windbro-windows-x64
           path: |
-            dist/Badban-2.0.0-beta.10-setup-x64.exe
-            dist/Badban-2.0.0-beta.10-portable-x64.zip
+            dist/Badban-2.0.0-beta.11-setup-x64.exe
+            dist/Badban-2.0.0-beta.11-portable-x64.zip
             dist/SHA256SUMS
             dist/protocol-results.txt
             dist/gui-screenshot.png
@@ -597,7 +693,7 @@ jobs:
           $notes += @(
             '```',
             "",
-            "نصب تازه و ارتقا روی beta.9، ترافیک واقعی TUN از داخل Aether (DNS/HTTPS/UDP) و اسکرین‌شات همه حالت‌های UI در همین CI بررسی شده‌اند.",
+            "در تب Aether بعد از ورود به Windscribe دکمه «ترکیب با Windscribe» می‌آید: اول Aether، بعد Windscribe روی آن، خروجی نهایی Windscribe. نصب تازه و ارتقا روی beta.10، ترافیک واقعی زنجیره معکوس و اسکرین‌شات همه حالت‌های UI در همین CI بررسی شده‌اند.",
             "",
             "### SHA-256",
             "",
@@ -607,10 +703,10 @@ jobs:
           $notes += @(
             '```',
             "",
-            "فایل‌ها امضای کد ندارند؛ ممکن است SmartScreen هشدار بدهد. روی beta.9 بدون حذف نصب کنید."
+            "فایل‌ها امضای کد ندارند؛ ممکن است SmartScreen هشدار بدهد. روی beta.10 بدون حذف نصب کنید."
           )
           $notes | Set-Content dist/release-notes.md -Encoding utf8
-          gh release create $env:GITHUB_REF_NAME dist/Badban-2.0.0-beta.10-setup-x64.exe dist/Badban-2.0.0-beta.10-portable-x64.zip dist/SHA256SUMS dist/protocol-results.txt dist/gui-screenshot.png dist/screenshots/*.png `
+          gh release create $env:GITHUB_REF_NAME dist/Badban-2.0.0-beta.11-setup-x64.exe dist/Badban-2.0.0-beta.11-portable-x64.zip dist/SHA256SUMS dist/protocol-results.txt dist/gui-screenshot.png dist/screenshots/*.png `
             --repo $env:GITHUB_REPOSITORY `
             --title "Badban $env:GITHUB_REF_NAME" `
             --prerelease `

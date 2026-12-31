@@ -423,6 +423,7 @@ struct UiSignals {
     scan_mode: Signal<AetherScanMode>,
     wg_strong: Signal<bool>,
     combined: Signal<bool>,
+    reverse_combined: Signal<bool>,
     manual_endpoint: Signal<Option<String>>,
     scan_results: Signal<Vec<ScanResult>>,
     scanning: Signal<bool>,
@@ -730,11 +731,24 @@ fn connect_aether_action(service: Option<&Service>, lang: Language, mut s: UiSig
     s.notice.set(None);
     s.flash.set(None);
     let protocol = (s.protocol)();
+    let server = (s.selected_id)()
+        .and_then(|id| (s.servers)().into_iter().find(|srv| srv.id == id))
+        .or_else(|| (s.servers)().into_iter().next());
+    if (s.reverse_combined)() && ((s.session)().is_none() || server.is_none()) {
+        s.notice.set(Some(
+            lang.pick(
+                "ترکیب با Windscribe فقط بعد از ورود به حساب و انتخاب سرور در تب Windscribe فعال می‌شود.",
+                "Combine with Windscribe needs a signed-in account and a selected server.",
+            )
+            .to_owned(),
+        ));
+        return;
+    }
     s.log_lines.with_mut(|lines| {
         lines.push(format!("connect requested: Aether {}", protocol.label()));
     });
     spawn(async move {
-        match service.connect_aether().await {
+        match service.connect_aether(server).await {
             Ok(new_status) => {
                 if (s.pending)() == Some(Pending::Connecting) {
                     s.status.set(Some(new_status));
@@ -1285,7 +1299,7 @@ fn App() -> Element {
         tray_disconnect: use_signal(|| 0_u32),
         tray_quit: use_signal(|| false),
         tab: use_signal(|| match demo_name {
-            Some("aether" | "aether-connected" | "scanner") => Tab::Aether,
+            Some("aether" | "aether-connected" | "aether-reverse" | "scanner") => Tab::Aether,
             Some(_) => Tab::Windscribe,
             None => service.as_ref().map_or(Tab::Aether, |svc| {
                 if svc.settings().active_tab == "windscribe" {
@@ -1310,6 +1324,15 @@ fn App() -> Element {
             service
                 .as_ref()
                 .is_none_or(|svc| svc.settings().windscribe_combined)
+        }),
+        reverse_combined: use_signal(|| {
+            if is_demo {
+                matches!(demo_name, Some("aether" | "aether-connected" | "aether-reverse"))
+            } else {
+                service
+                    .as_ref()
+                    .is_some_and(|svc| svc.settings().aether_windscribe_combined)
+            }
         }),
         manual_endpoint: use_signal(|| {
             if demo_name == Some("scanner") {
@@ -2097,6 +2120,36 @@ fn aether_tab_view(mut s: UiSignals, lang: Language, service: Option<&Service>) 
                         {t("اسکنر اندپوینت و تنظیمات", "Endpoint scanner & settings")}
                     }
                 }
+                if (s.session)().is_some() {
+                    div { class: "endpoint-card",
+                        div { class: "setting-item",
+                            div {
+                                div { class: "setting-text", {t("ترکیب با Windscribe", "Combine with Windscribe")} }
+                                div { class: "setting-desc",
+                                    {t("اول Aether وصل می‌شود، بعد Windscribe روی آن سوار می‌شود؛ خروجی نهایی Windscribe است و فقط TCP رد می‌شود. سرور از تب Windscribe انتخاب می‌شود.",
+                                       "Aether connects first, then Windscribe rides on top; final exit is Windscribe, TCP only. Server is chosen in the Windscribe tab.")}
+                                }
+                            }
+                            input {
+                                r#type: "checkbox",
+                                checked: (s.reverse_combined)(),
+                                disabled: locked,
+                                onchange: {
+                                    let service = service.cloned();
+                                    move |evt: Event<FormData>| {
+                                        let value = evt.checked();
+                                        s.reverse_combined.set(value);
+                                        if let Some(svc) = &service {
+                                            let _ = svc.update_settings(|st| {
+                                                st.aether_windscribe_combined = value;
+                                            });
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2403,6 +2456,11 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
     let exit_line = current_status.as_ref().and_then(|st| {
         st.exit_kind.as_deref().map(|kind| match kind {
             "warp" => t("خروجی: WARP · UDP فعال", "Exit: WARP · UDP on").to_owned(),
+            "windscribe_reverse" => t(
+                "خروجی: Windscribe روی Aether · فقط TCP",
+                "Exit: Windscribe over Aether · TCP only",
+            )
+            .to_owned(),
             "windscribe_tcp_fallback" => t(
                 "حالت پشتیبان TCP-only (Aether وصل نشد) · UDP خاموش",
                 "TCP-only fallback (Aether failed) · UDP off",

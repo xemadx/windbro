@@ -52,6 +52,10 @@ pub struct Settings {
     /// Combined Windscribe+Aether mode for UDP. Default on, with
     /// automatic fallback to TCP-only Windscribe.
     pub windscribe_combined: bool,
+    /// Reverse chain in the Aether tab: Aether first, then the
+    /// Windscribe proxy on top (final exit Windscribe). Only shown
+    /// after a Windscribe account is signed in. Default off.
+    pub aether_windscribe_combined: bool,
     /// Smart-engine winning combos, `network|protocol=encoded` lines.
     pub smart_winners: Vec<String>,
 }
@@ -75,6 +79,7 @@ impl Default for Settings {
             scan_endpoints_protocol: None,
             wg_strong: true,
             windscribe_combined: true,
+            aether_windscribe_combined: false,
             smart_winners: Vec::new(),
         }
     }

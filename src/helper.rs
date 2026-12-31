@@ -17,8 +17,10 @@ use crate::aether::{
     AETHER_EXE_SHA256, AetherProtocol, Attempt, build_combined_args, build_protocol_args,
     combined_deadline, smart_attempt_deadline, wg_strong_attempt_deadline,
 };
-use crate::bridge::{ConnectBridge, socks_warp_probe};
-use crate::config::{ConfigOptions, ResolvedHost, build_aether_config, build_config};
+use crate::bridge::{ConnectBridge, socks_warp_probe, socks_windscribe_probe};
+use crate::config::{
+    ConfigOptions, ResolvedHost, build_aether_config, build_config, build_reverse_config,
+};
 use crate::error::{Error, Result};
 use crate::ipc::{
     ConnectPlan, HelperRequest, HelperResponse, HelperStatus, LIBCRONET_SHA256,
@@ -297,6 +299,13 @@ enum TargetKind {
         hostnames: Vec<String>,
         creds: ProxyCreds,
     },
+    Reverse {
+        protocol: AetherProtocol,
+        attempts: Vec<Attempt>,
+        strong_wireguard: bool,
+        hostnames: Vec<String>,
+        creds: ProxyCreds,
+    },
 }
 
 struct Target {
@@ -452,6 +461,19 @@ impl Helper {
                     ConnectPlan::Combined { hostnames, creds } => {
                         TargetKind::Combined { hostnames, creds }
                     }
+                    ConnectPlan::Reverse {
+                        protocol,
+                        attempts,
+                        strong_wireguard,
+                        hostnames,
+                        creds,
+                    } => TargetKind::Reverse {
+                        protocol,
+                        attempts,
+                        strong_wireguard,
+                        hostnames,
+                        creds,
+                    },
                 },
                 pinned: None,
                 winner: None,
@@ -486,6 +508,28 @@ impl Helper {
                 }
                 if attempts.iter().any(|attempt| !attempt.is_valid()) {
                     return Err(Error::Validation("invalid Aether attempt".into()));
+                }
+            }
+            TargetKind::Reverse {
+                attempts,
+                hostnames,
+                creds,
+                ..
+            } => {
+                if attempts.is_empty() || attempts.len() > 12 {
+                    return Err(Error::Validation("invalid attempt count".into()));
+                }
+                if attempts.iter().any(|attempt| !attempt.is_valid()) {
+                    return Err(Error::Validation("invalid Aether attempt".into()));
+                }
+                if hostnames.is_empty() || hostnames.len() > 4 {
+                    return Err(Error::Validation("invalid host count".into()));
+                }
+                for hostname in hostnames {
+                    validate_proxy_hostname(hostname)?;
+                }
+                if creds.username.is_empty() || creds.password.is_empty() {
+                    return Err(Error::Validation("proxy credentials are empty".into()));
                 }
             }
             TargetKind::Windscribe { hostnames, creds }
@@ -568,6 +612,7 @@ impl Helper {
             Aether(AetherProtocol, Vec<Attempt>, bool),
             Windscribe(Vec<String>),
             Combined(Vec<String>),
+            Reverse(AetherProtocol, Vec<Attempt>, bool, Vec<String>),
         }
         let plan = {
             let inner = self.lock();
@@ -580,6 +625,18 @@ impl Helper {
                 } => Plan::Aether(*protocol, attempts.clone(), *strong_wireguard),
                 TargetKind::Windscribe { hostnames, .. } => Plan::Windscribe(hostnames.clone()),
                 TargetKind::Combined { hostnames, .. } => Plan::Combined(hostnames.clone()),
+                TargetKind::Reverse {
+                    protocol,
+                    attempts,
+                    strong_wireguard,
+                    hostnames,
+                    ..
+                } => Plan::Reverse(
+                    *protocol,
+                    attempts.clone(),
+                    *strong_wireguard,
+                    hostnames.clone(),
+                ),
             }
         };
         match plan {
@@ -622,6 +679,39 @@ impl Helper {
                 }))
             }
             Plan::Windscribe(hostnames) => self.establish_windscribe(generation, &hostnames),
+            Plan::Reverse(protocol, attempts, strong, hostnames) => {
+                let total = attempts.len();
+                let mut last_error: Option<Error> = None;
+                for (index, attempt) in attempts.into_iter().enumerate() {
+                    if !self.is_current(generation) {
+                        return Err(Error::Cancelled);
+                    }
+                    self.push_log(&format!(
+                        "reverse chain: Aether {} attempt {}/{} first, then Windscribe",
+                        protocol.label(),
+                        index + 1,
+                        total
+                    ));
+                    match self.launch_reverse(generation, protocol, &attempt, strong, &hostnames) {
+                        Ok(()) => return Ok(()),
+                        Err(error) => {
+                            if !self.is_current(generation) || error.is_fatal() {
+                                return Err(error);
+                            }
+                            self.push_log(&format!(
+                                "reverse attempt {} failed: {}",
+                                index + 1,
+                                redact_line(&error.to_string(), &[])
+                            ));
+                            last_error = Some(error);
+                            self.stop_child_exact(generation);
+                        }
+                    }
+                }
+                Err(last_error.unwrap_or_else(|| {
+                    Error::Engine("reverse chain could not connect".into())
+                }))
+            }
             Plan::Combined(hostnames) => {
                 let deadline = Instant::now() + CONNECT_BUDGET + Duration::from_secs(120);
                 let mut last_error: Option<Error> = None;
@@ -843,9 +933,9 @@ impl Helper {
         let inner = self.lock();
         let target = inner.target.as_ref().ok_or(Error::Cancelled)?;
         match &target.kind {
-            TargetKind::Windscribe { creds, .. } | TargetKind::Combined { creds, .. } => {
-                Ok(creds.clone())
-            }
+            TargetKind::Windscribe { creds, .. }
+            | TargetKind::Combined { creds, .. }
+            | TargetKind::Reverse { creds, .. } => Ok(creds.clone()),
             TargetKind::Aether { .. } => Err(Error::Cancelled),
         }
     }
@@ -960,6 +1050,126 @@ impl Helper {
             None,
             None,
             "warp",
+        )
+    }
+
+    /// Reverse chain: Aether first (selected protocol), verified
+    /// WARP, then the pinned Windscribe proxy on top through the
+    /// Aether SOCKS5, verified by a real probe through both legs
+    /// before sing-box/TUN come up. Final exit is Windscribe.
+    fn launch_reverse(
+        &self,
+        generation: u64,
+        protocol: AetherProtocol,
+        attempt: &Attempt,
+        strong_wireguard: bool,
+        hostnames: &[String],
+    ) -> Result<()> {
+        if !self.is_current(generation) {
+            return Err(Error::Cancelled);
+        }
+        let creds = self.target_creds()?;
+        let work_dir = Self::aether_work_dir()?;
+        let has_identity = crate::scanner::has_identity(&work_dir);
+        let socks_port = crate::scanner::free_port()?;
+        let args = build_protocol_args(
+            socks_port,
+            &crate::scanner::config_path(&work_dir).to_string_lossy(),
+            protocol,
+            attempt,
+        );
+        let deadline = if strong_wireguard && protocol == AetherProtocol::Wireguard {
+            wg_strong_attempt_deadline(has_identity)
+        } else {
+            smart_attempt_deadline(protocol, has_identity)
+        };
+        let _trace = self.start_aether(
+            generation,
+            &args,
+            &work_dir,
+            socks_port,
+            deadline,
+            strong_wireguard && protocol == AetherProtocol::Wireguard,
+        )?;
+        let mut last_error: Option<Error> = None;
+        for hostname in hostnames {
+            if !self.is_current(generation) {
+                return Err(Error::Cancelled);
+            }
+            let hostname = validate_proxy_hostname(hostname)?;
+            self.push_log(&format!(
+                "reverse chain: Windscribe {hostname} on top of Aether"
+            ));
+            match self.runtime.block_on(socks_windscribe_probe(
+                socks_port,
+                &hostname,
+                &creds,
+                Duration::from_secs(25),
+            )) {
+                Ok(public_ip) => {
+                    self.start_reverse_singbox(generation, &hostname, &creds, socks_port)?;
+                    let pinned = ResolvedHost {
+                        hostname: hostname.clone(),
+                        address: "127.0.0.1".parse().unwrap_or(IpAddr::from([127, 0, 0, 1])),
+                    };
+                    return self.finish_connected(
+                        generation,
+                        public_ip,
+                        Some(pinned),
+                        Some(attempt.clone()),
+                        Some(protocol),
+                        "windscribe_reverse",
+                    );
+                }
+                Err(error) => {
+                    self.push_log(&format!(
+                        "reverse Windscribe {hostname} failed: {}",
+                        redact_line(&error.to_string(), &[])
+                    ));
+                    last_error = Some(error);
+                }
+            }
+        }
+        Err(last_error.unwrap_or_else(|| {
+            Error::Engine("reverse chain: no Windscribe host answered through Aether".into())
+        }))
+    }
+
+    fn start_reverse_singbox(
+        &self,
+        generation: u64,
+        hostname: &str,
+        creds: &ProxyCreds,
+        socks_port: u16,
+    ) -> Result<()> {
+        let (allow_lan, want_kill_switch) = self.target_flags()?;
+        let dir = engine_dir();
+        let engine_exe = verify_engine(&dir)?;
+        let aether_exe = verify_aether(&dir)?;
+        let app_exe =
+            std::env::current_exe().map_err(|e| Error::io("resolve own executable path", e))?;
+        let data_dir = crate::platform::protected_data_dir()?;
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| Error::io("create protected data directory", e))?;
+        let config = build_reverse_config(
+            hostname,
+            creds,
+            socks_port,
+            &ConfigOptions {
+                app_path: app_exe,
+                engine_path: engine_exe,
+                aether_path: Some(aether_exe.clone()),
+                allow_lan,
+                log_path: data_dir.join("engine.log"),
+                cache_path: data_dir.join("cache.db"),
+            },
+        )?;
+        self.start_singbox(
+            generation,
+            &config,
+            want_kill_switch,
+            Some(&aether_exe),
+            &[&creds.username, creds.password.as_str()],
         )
     }
 
@@ -1212,7 +1422,8 @@ impl Helper {
                 target.pinned = Some(resolved);
                 match &mut target.kind {
                     TargetKind::Windscribe { hostnames, .. }
-                    | TargetKind::Combined { hostnames, .. } => {
+                    | TargetKind::Combined { hostnames, .. }
+                    | TargetKind::Reverse { hostnames, .. } => {
                         *hostnames = vec![hostname];
                     }
                     TargetKind::Aether { .. } => {}
@@ -1436,6 +1647,7 @@ impl Helper {
         enum Probe {
             Proxy(ResolvedHost, ProxyCreds),
             Socks(u16),
+            Reverse(u16, String, ProxyCreds),
         }
         let helper = self.clone();
         std::thread::spawn(move || {
@@ -1502,6 +1714,14 @@ impl Helper {
                                         .map(|pinned| Probe::Proxy(pinned, creds.clone()))
                                 })
                             }
+                            TargetKind::Reverse { creds, .. } => match (socks, &target.pinned) {
+                                (Some(port), Some(pinned)) => Some(Probe::Reverse(
+                                    port,
+                                    pinned.hostname.clone(),
+                                    creds.clone(),
+                                )),
+                                _ => None,
+                            },
                             TargetKind::Windscribe { creds, .. }
                             | TargetKind::Combined { creds, .. } => target
                                 .pinned
@@ -1518,6 +1738,9 @@ impl Helper {
                     Probe::Proxy(pinned, creds) => {
                         helper.runtime.block_on(probe_public_ip(&pinned, &creds))
                     }
+                    Probe::Reverse(port, hostname, creds) => helper.runtime.block_on(
+                        socks_windscribe_probe(port, &hostname, &creds, crate::watchdog::PROBE_TIMEOUT),
+                    ),
                     Probe::Socks(port) => helper
                         .runtime
                         .block_on(socks_warp_probe(port, crate::watchdog::PROBE_TIMEOUT))
@@ -1631,6 +1854,7 @@ impl Helper {
             Aether(AetherProtocol, Attempt, bool),
             Windscribe(ResolvedHost),
             Combined(ResolvedHost),
+            Reverse(AetherProtocol, Attempt, bool, Vec<String>),
         }
         let relaunch = {
             let inner = self.lock();
@@ -1651,6 +1875,20 @@ impl Helper {
                 TargetKind::Windscribe { .. } => {
                     Relaunch::Windscribe(target.pinned.clone().ok_or(Error::Cancelled)?)
                 }
+                TargetKind::Reverse {
+                    protocol,
+                    attempts,
+                    strong_wireguard,
+                    hostnames,
+                    ..
+                } => {
+                    let attempt = target
+                        .winner
+                        .clone()
+                        .or_else(|| attempts.first().cloned())
+                        .ok_or(Error::Cancelled)?;
+                    Relaunch::Reverse(*protocol, attempt, *strong_wireguard, hostnames.clone())
+                }
                 TargetKind::Combined { .. } => {
                     let pinned = target.pinned.clone().ok_or(Error::Cancelled)?;
                     if inner.exit_kind.as_deref() == Some("windscribe_tcp_fallback") {
@@ -1666,6 +1904,9 @@ impl Helper {
                 self.launch_aether_attempt(generation, protocol, &attempt, strong)
             }
             Relaunch::Windscribe(resolved) => self.launch_windscribe(generation, resolved),
+            Relaunch::Reverse(protocol, attempt, strong, hostnames) => {
+                self.launch_reverse(generation, protocol, &attempt, strong, &hostnames)
+            }
             Relaunch::Combined(resolved) => {
                 let hostname = resolved.hostname.clone();
                 match self.launch_combined(generation, resolved.clone()) {

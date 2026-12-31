@@ -1,0 +1,148 @@
+{
+  "dns": {
+    "final": "dns-remote",
+    "rules": [
+      {
+        "action": "predefined",
+        "query_type": [
+          "AAAA"
+        ],
+        "rcode": "NOERROR"
+      },
+      {
+        "action": "route",
+        "domain_suffix": [
+          "msftconnecttest.com",
+          "msftncsi.com",
+          "windscribe.com"
+        ],
+        "server": "dns-direct"
+      },
+      {
+        "action": "route",
+        "query_type": [
+          "A"
+        ],
+        "rewrite_ttl": 60,
+        "server": "dns-fake"
+      }
+    ],
+    "servers": [
+      {
+        "detour": "proxy",
+        "server": "1.1.1.1",
+        "tag": "dns-remote",
+        "type": "https"
+      },
+      {
+        "tag": "dns-direct",
+        "type": "local"
+      },
+      {
+        "inet4_range": "198.18.0.0/15",
+        "tag": "dns-fake",
+        "type": "fakeip"
+      }
+    ],
+    "strategy": "ipv4_only"
+  },
+  "experimental": {
+    "cache_file": {
+      "enabled": true,
+      "path": "C:\\ProgramData\\WindBro\\cache.db",
+      "store_fakeip": true
+    }
+  },
+  "inbounds": [
+    {
+      "address": [
+        "172.19.0.1/30",
+        "fdfe:dcba:9876::1/126"
+      ],
+      "auto_route": true,
+      "interface_name": "Badban",
+      "mtu": 1400,
+      "stack": "mixed",
+      "strict_route": true,
+      "tag": "tun-in",
+      "type": "tun"
+    }
+  ],
+  "log": {
+    "level": "warn",
+    "output": "C:\\ProgramData\\WindBro\\engine.log",
+    "timestamp": true
+  },
+  "outbounds": [
+    {
+      "connect_timeout": "12s",
+      "detour": "aether",
+      "password": "secret",
+      "server": "ams-001.windscribe.com",
+      "server_port": 443,
+      "tag": "proxy",
+      "tcp_keep_alive": "30s",
+      "tcp_keep_alive_interval": "15s",
+      "tls": {
+        "enabled": true,
+        "server_name": "ams-001.windscribe.com"
+      },
+      "type": "http",
+      "username": "user"
+    },
+    {
+      "connect_timeout": "8s",
+      "server": "127.0.0.1",
+      "server_port": 1819,
+      "tag": "aether",
+      "tcp_keep_alive": "30s",
+      "tcp_keep_alive_interval": "15s",
+      "type": "socks",
+      "version": "5"
+    },
+    {
+      "tag": "direct",
+      "type": "direct"
+    }
+  ],
+  "route": {
+    "auto_detect_interface": true,
+    "default_domain_resolver": "dns-direct",
+    "final": "proxy",
+    "find_process": true,
+    "rules": [
+      {
+        "action": "route",
+        "outbound": "direct",
+        "process_path": [
+          "C:\\Program Files\\WindBro\\WindBro.exe",
+          "C:\\Program Files\\WindBro\\engine\\sing-box.exe",
+          "C:\\Program Files\\WindBro\\engine\\aether.exe"
+        ]
+      },
+      {
+        "action": "hijack-dns",
+        "network": "udp",
+        "port": 53
+      },
+      {
+        "action": "reject",
+        "network": "tcp",
+        "port": 53
+      },
+      {
+        "action": "route",
+        "ip_is_private": true,
+        "outbound": "direct"
+      },
+      {
+        "action": "reject",
+        "ip_version": 6
+      },
+      {
+        "action": "reject",
+        "network": "udp"
+      }
+    ]
+  }
+}
