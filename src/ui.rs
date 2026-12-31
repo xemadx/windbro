@@ -2052,6 +2052,38 @@ fn aether_tab_view(mut s: UiSignals, lang: Language, service: Option<&Service>) 
     let locked = state.is_connected() || state.is_busy() || (s.pending)().is_some();
     let manual = (s.manual_endpoint)();
     rsx! {
+        if (s.session)().is_some() {
+            div { class: "servers-card reverse-card",
+                    div { class: "endpoint-card",
+                        div { class: "setting-item",
+                            div {
+                                div { class: "setting-text", {t("ترکیب با Windscribe", "Combine with Windscribe")} }
+                                div { class: "setting-desc",
+                                    {t("اول Aether وصل می‌شود، بعد Windscribe روی آن سوار می‌شود؛ خروجی نهایی Windscribe است و فقط TCP رد می‌شود. سرور از تب Windscribe انتخاب می‌شود.",
+                                       "Aether connects first, then Windscribe rides on top; final exit is Windscribe, TCP only. Server is chosen in the Windscribe tab.")}
+                                }
+                            }
+                            input {
+                                r#type: "checkbox",
+                                checked: (s.reverse_combined)(),
+                                disabled: locked,
+                                onchange: {
+                                    let service = service.cloned();
+                                    move |evt: Event<FormData>| {
+                                        let value = evt.checked();
+                                        s.reverse_combined.set(value);
+                                        if let Some(svc) = &service {
+                                            let _ = svc.update_settings(|st| {
+                                                st.aether_windscribe_combined = value;
+                                            });
+                                        }
+                                    }
+                                },
+                            }
+                        }
+                    }
+            }
+        }
         div { class: "servers-card",
             div { class: "section-row",
                 span { class: "section-title", {t("پروتکل اتصال", "Connection protocol")} }
@@ -2121,36 +2153,6 @@ fn aether_tab_view(mut s: UiSignals, lang: Language, service: Option<&Service>) 
                         class: "tool-btn",
                         onclick: move |_| s.show_settings.set(true),
                         {t("اسکنر اندپوینت و تنظیمات", "Endpoint scanner & settings")}
-                    }
-                }
-                if (s.session)().is_some() {
-                    div { class: "endpoint-card",
-                        div { class: "setting-item",
-                            div {
-                                div { class: "setting-text", {t("ترکیب با Windscribe", "Combine with Windscribe")} }
-                                div { class: "setting-desc",
-                                    {t("اول Aether وصل می‌شود، بعد Windscribe روی آن سوار می‌شود؛ خروجی نهایی Windscribe است و فقط TCP رد می‌شود. سرور از تب Windscribe انتخاب می‌شود.",
-                                       "Aether connects first, then Windscribe rides on top; final exit is Windscribe, TCP only. Server is chosen in the Windscribe tab.")}
-                                }
-                            }
-                            input {
-                                r#type: "checkbox",
-                                checked: (s.reverse_combined)(),
-                                disabled: locked,
-                                onchange: {
-                                    let service = service.cloned();
-                                    move |evt: Event<FormData>| {
-                                        let value = evt.checked();
-                                        s.reverse_combined.set(value);
-                                        if let Some(svc) = &service {
-                                            let _ = svc.update_settings(|st| {
-                                                st.aether_windscribe_combined = value;
-                                            });
-                                        }
-                                    }
-                                },
-                            }
-                        }
                     }
                 }
             }
