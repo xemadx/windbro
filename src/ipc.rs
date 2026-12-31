@@ -3,6 +3,7 @@
 //! The helper re-validates everything it receives; the UI is not trusted
 //! just because it connected.
 
+use crate::aether::{AetherProtocol, Attempt};
 use crate::models::ProxyCreds;
 use crate::state::ConnectionState;
 use serde::{Deserialize, Serialize};
@@ -27,16 +28,47 @@ pub const WINTUN_ZIP_SHA256: &str =
 pub const WINTUN_DLL_SHA256: &str =
     "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce";
 
+/// How the helper should establish the tunnel (beta.10).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum ConnectPlan {
+    /// Direct Aether (default tab): the attempt ladder is tried in
+    /// order; exactly the selected protocol connects.
+    Aether {
+        /// Selected protocol.
+        protocol: AetherProtocol,
+        /// Smart/strong attempt ladder, winner first.
+        attempts: Vec<Attempt>,
+        /// Strong WireGuard chain (shorter per-attempt deadlines).
+        strong_wireguard: bool,
+    },
+    /// Windscribe HTTPS proxy only (TCP, exact beta.9 behaviour).
+    Windscribe {
+        /// Allowlisted proxy hostnames, best first.
+        hostnames: Vec<String>,
+        /// Proxy credentials fetched by the UI from the API.
+        creds: ProxyCreds,
+    },
+    /// Combined: Aether MASQUE HTTP/2 through the local CONNECT
+    /// bridge to the pinned Windscribe proxy, then WARP (UDP). On
+    /// Aether failure the helper falls back to TCP-only Windscribe
+    /// on the same pinned host and says so in the log/label.
+    Combined {
+        /// Allowlisted proxy hostnames, best first.
+        hostnames: Vec<String>,
+        /// Proxy credentials fetched by the UI from the API.
+        creds: ProxyCreds,
+    },
+}
+
 /// Requests the UI may send to the helper.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HelperRequest {
     /// Start (or switch) the tunnel.
     Connect {
-        /// Allowlisted proxy hostnames, best first.
-        hostnames: Vec<String>,
-        /// Proxy credentials fetched by the UI from the API.
-        creds: ProxyCreds,
+        /// Establishment plan.
+        plan: ConnectPlan,
         /// Whether LAN/private destinations bypass the tunnel.
         allow_lan: bool,
         /// Whether the kill switch is requested.
@@ -63,9 +95,22 @@ pub struct HelperStatus {
     pub kill_switch_active: bool,
     /// Engine restart count since connect.
     pub restarts: u32,
+    /// Recent redacted progress lines (scan/attempts), oldest first.
+    #[serde(default)]
+    pub log: Vec<String>,
+    /// Winning smart-engine combo, once an Aether attempt succeeded.
+    #[serde(default)]
+    pub winner: Option<Attempt>,
+    /// Protocol of the winning attempt.
+    #[serde(default)]
+    pub winner_protocol: Option<AetherProtocol>,
+    /// Exit kind: `warp`, `windscribe` or `windscribe_tcp_fallback`.
+    #[serde(default)]
+    pub exit_kind: Option<String>,
 }
 
 /// Responses from the helper.
+#[allow(clippy::large_enum_variant)] // IPC value, sent once per request
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HelperResponse {

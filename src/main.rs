@@ -19,6 +19,7 @@ fn main() -> ExitCode {
         Some("--version" | "-V") => {
             println!("Badban {}", windbro::VERSION);
             println!("sing-box {}", windbro::ipc::SING_BOX_VERSION);
+            println!("aether {}", windbro::aether::AETHER_VERSION);
             ExitCode::SUCCESS
         }
         Some("--self-test") => match windbro::self_test() {
@@ -40,6 +41,27 @@ fn main() -> ExitCode {
                 windbro::ui::launch_demo(scene);
             }
             ExitCode::SUCCESS
+        }
+        Some("--aether-probe") => {
+            // CI protocol probe; demo feature only, never in releases.
+            #[cfg(feature = "demo")]
+            {
+                match windbro::probe_cli::run(&args[2..]) {
+                    Ok(report) => {
+                        println!("{report}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("aether probe failed: {error}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            #[cfg(not(feature = "demo"))]
+            {
+                eprintln!("--aether-probe is only available in demo builds");
+                ExitCode::FAILURE
+            }
         }
         Some("--helper") => {
             let Some(pipe_name) = args.get(2) else {

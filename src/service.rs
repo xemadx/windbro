@@ -1,15 +1,19 @@
 //! Application service layer between the UI and the API/helper.
 
+use crate::aether::{
+    AetherProtocol, AetherScanMode, Attempt, ScanResult, build_smart_attempts,
+    build_wg_strong_attempts, order_attempts_with_winner, should_auto_scan,
+};
 use crate::api::WindscribeApi;
 use crate::error::{Error, Result};
-use crate::ipc::{HelperRequest, HelperResponse, HelperStatus};
+use crate::ipc::{ConnectPlan, HelperRequest, HelperResponse, HelperStatus};
 use crate::models::{AuthToken, DataCenter, SessionInfo};
 use crate::platform::HelperClient;
 use crate::redact::redact_line;
 use crate::state::ConnectionState;
 use crate::storage::{AppPaths, Settings};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -22,6 +26,10 @@ struct ServiceCore {
     /// Serializes the final Connect/Disconnect pipe requests so a manual
     /// Disconnect can never be followed by an older in-flight Connect.
     action_lock: tokio::sync::Mutex<()>,
+    /// Progress lines from auto-scan / manual scan for the UI log.
+    progress: Mutex<Vec<String>>,
+    /// Cancels a running endpoint scan (manual or auto-scan).
+    scan_cancel: Arc<AtomicBool>,
 }
 
 impl Drop for ServiceCore {
@@ -61,6 +69,10 @@ const fn disconnected_status() -> HelperStatus {
         label: None,
         kill_switch_active: false,
         restarts: 0,
+        log: Vec::new(),
+        winner: None,
+        winner_protocol: None,
+        exit_kind: None,
     }
 }
 
@@ -78,6 +90,8 @@ impl Service {
                 launch_lock: Mutex::new(()),
                 connect_epoch: AtomicU64::new(0),
                 action_lock: tokio::sync::Mutex::new(()),
+                progress: Mutex::new(Vec::new()),
+                scan_cancel: Arc::new(AtomicBool::new(false)),
             }),
         })
     }
@@ -103,6 +117,113 @@ impl Service {
         };
         self.paths.save_settings(&snapshot)?;
         Ok(snapshot)
+    }
+
+    /// Pushes one progress line for the UI log.
+    pub fn push_progress(&self, line: &str) {
+        let mut guard = match self.core.progress.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.push(crate::redact::redact_line(line, &[]));
+        if guard.len() > 200 {
+            let extra = guard.len() - 200;
+            guard.drain(..extra);
+        }
+    }
+
+    /// Drains pending progress lines (auto-scan / scanner log).
+    #[must_use]
+    pub fn take_progress(&self) -> Vec<String> {
+        let mut guard = match self.core.progress.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        std::mem::take(&mut *guard)
+    }
+
+    fn progress_callback(&self) -> Arc<dyn Fn(String) + Send + Sync> {
+        let service = self.clone();
+        Arc::new(move |line: String| service.push_progress(&line))
+    }
+
+    /// Cancels a running endpoint scan.
+    pub fn cancel_scan(&self) {
+        self.core.scan_cancel.store(true, Ordering::SeqCst);
+    }
+
+    /// Runs the Aether endpoint scanner (real handshakes) in the UI
+    /// process — no UAC prompt just to scan. Results are saved as
+    /// the rotation list, never as a manual endpoint.
+    pub async fn scan_endpoints(
+        &self,
+        protocol: AetherProtocol,
+        mode: AetherScanMode,
+    ) -> Result<Vec<ScanResult>> {
+        self.run_scan(protocol, mode, mode.timeout()).await
+    }
+
+    async fn run_scan(
+        &self,
+        protocol: AetherProtocol,
+        mode: AetherScanMode,
+        timeout: Duration,
+    ) -> Result<Vec<ScanResult>> {
+        let binary = crate::helper::verify_aether(&crate::helper::engine_dir())?;
+        let work_dir = self.paths.data_dir.join("aether");
+        self.core.scan_cancel.store(false, Ordering::SeqCst);
+        let cancel = Arc::clone(&self.core.scan_cancel);
+        let callback = self.progress_callback();
+        let results = tokio::task::spawn_blocking(move || {
+            crate::scanner::scan(
+                &binary, &work_dir, protocol, mode, timeout, &cancel, &callback,
+            )
+        })
+        .await
+        .map_err(|e| Error::Helper(format!("scanner task failed: {e}")))??;
+        if !results.is_empty() {
+            let endpoints: Vec<String> = results
+                .iter()
+                .map(|result| result.endpoint.clone())
+                .collect();
+            let _ = self.update_settings(|settings| {
+                settings.scan_endpoints = endpoints;
+                settings.scan_endpoints_protocol = Some(protocol.key().into());
+            });
+        }
+        Ok(results)
+    }
+
+    /// Saves a manually chosen endpoint; it takes priority and
+    /// disables auto-scan until cleared.
+    pub fn save_manual_endpoint(
+        &self,
+        protocol: AetherProtocol,
+        endpoint: &str,
+        rtt_ms: f64,
+    ) -> Result<Settings> {
+        if !crate::aether::is_valid_endpoint(endpoint) {
+            return Err(Error::Validation("invalid endpoint".into()));
+        }
+        self.update_settings(|settings| {
+            settings.manual_endpoint = Some(endpoint.trim().to_owned());
+            settings.manual_endpoint_protocol = Some(protocol.key().into());
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                settings.manual_endpoint_rtt_ms = Some(rtt_ms.max(0.0) as u64);
+            }
+        })
+    }
+
+    /// Clears the manual endpoint; auto-scan on connect resumes.
+    pub fn clear_manual_endpoint(&self) -> Result<Settings> {
+        self.update_settings(|settings| {
+            settings.manual_endpoint = None;
+            settings.manual_endpoint_protocol = None;
+            settings.manual_endpoint_rtt_ms = None;
+            settings.scan_endpoints = Vec::new();
+            settings.scan_endpoints_protocol = None;
+        })
     }
 
     /// Stored session hash, if any.
@@ -253,12 +374,133 @@ impl Service {
         let (creds, pings) = tokio::join!(self.api.get_credentials(&hash), ping_fut);
         let creds = creds?;
 
-        // Cancelled while fetching credentials or pinging?
         if self.core.connect_epoch.load(Ordering::SeqCst) != epoch {
             return Ok(disconnected_status());
         }
 
         let hostnames = crate::ping::order_hosts_by_ping(hostnames, &pings);
+        // Combined mode (default): Aether through the pinned
+        // Windscribe proxy for UDP, automatic TCP-only fallback in
+        // the helper. Off: exact beta.9 Windscribe-only behaviour.
+        let plan = if settings.windscribe_combined {
+            ConnectPlan::Combined { hostnames, creds }
+        } else {
+            ConnectPlan::Windscribe { hostnames, creds }
+        };
+        let status = self.send_plan(plan, label, epoch).await?;
+
+        let _ = self.update_settings(|settings| {
+            settings.last_server_id = Some(server.id);
+            settings.recent.retain(|id| *id != server.id);
+            settings.recent.insert(0, server.id);
+            settings.recent.truncate(10);
+        });
+        Ok(status)
+    }
+
+    /// Direct Aether connect (default tab, no account): auto-scan
+    /// when no manual endpoint is saved, manual priority otherwise,
+    /// then the smart/strong attempt ladder in the helper.
+    pub async fn connect_aether(&self) -> Result<HelperStatus> {
+        let epoch = self.core.connect_epoch.load(Ordering::SeqCst);
+        let settings = self.settings();
+        let protocol = AetherProtocol::from_key(&settings.aether_protocol);
+        let manual = settings.manual_endpoint_for(protocol);
+
+        let mut scanned: Vec<String> = Vec::new();
+        if should_auto_scan(manual.as_deref()) {
+            self.push_progress(&format!(
+                "auto-scan: finding the best {} endpoint…",
+                protocol.label()
+            ));
+            match self
+                .run_scan(
+                    protocol,
+                    AetherScanMode::Turbo,
+                    crate::aether::AUTO_SCAN_TIMEOUT,
+                )
+                .await
+            {
+                Ok(results) => {
+                    scanned = results
+                        .iter()
+                        .map(|result| result.endpoint.clone())
+                        .collect();
+                    if let Some(best) = results.first() {
+                        self.push_progress(&format!(
+                            "auto-scan: best endpoint {} ({:.0} ms)",
+                            best.endpoint, best.rtt_ms
+                        ));
+                    } else {
+                        self.push_progress(
+                            "auto-scan found no endpoint; the core will pick by itself",
+                        );
+                    }
+                }
+                Err(error) if error.is_cancelled() => {
+                    return Ok(disconnected_status());
+                }
+                Err(error) => {
+                    self.push_progress(&format!(
+                        "auto-scan failed ({error}); the core will pick by itself"
+                    ));
+                }
+            }
+            if self.core.connect_epoch.load(Ordering::SeqCst) != epoch {
+                return Ok(disconnected_status());
+            }
+        } else if let Some(endpoint) = &manual {
+            self.push_progress(&format!(
+                "manual endpoint {endpoint} has priority; no auto-scan"
+            ));
+        }
+
+        let settings = self.settings();
+        let current_endpoint = manual.clone().or_else(|| scanned.first().cloned());
+        let strong = protocol == AetherProtocol::Wireguard && settings.wg_strong;
+        let ladder: Vec<Attempt> = if strong {
+            let mut endpoints = settings.endpoints_for(protocol);
+            for endpoint in &scanned {
+                if !endpoints.contains(endpoint) {
+                    endpoints.push(endpoint.clone());
+                }
+            }
+            endpoints.truncate(8);
+            build_wg_strong_attempts(&endpoints)
+        } else {
+            build_smart_attempts(protocol, current_endpoint.as_deref())
+        };
+        let winner_key = format!("win|{}", protocol.key());
+        let winner = settings.smart_winner(&winner_key);
+        let attempts = order_attempts_with_winner(
+            ladder,
+            winner.as_ref(),
+            current_endpoint.as_deref(),
+            manual.as_deref(),
+            protocol,
+        );
+        let label = format!("Aether · {}", protocol.label());
+        self.send_plan(
+            ConnectPlan::Aether {
+                protocol,
+                attempts,
+                strong_wireguard: strong,
+            },
+            label,
+            epoch,
+        )
+        .await
+    }
+
+    /// Launches the elevated helper (UAC) and sends one connect plan,
+    /// honouring cancellation at every step.
+    async fn send_plan(
+        &self,
+        plan: ConnectPlan,
+        label: String,
+        epoch: u64,
+    ) -> Result<HelperStatus> {
+        let settings = self.settings();
         let service = self.clone();
         let client = tokio::task::spawn_blocking(move || service.ensure_helper_blocking())
             .await
@@ -275,31 +517,20 @@ impl Service {
         }
 
         let request = HelperRequest::Connect {
-            hostnames,
-            creds,
+            plan,
             allow_lan: settings.allow_lan,
             kill_switch: settings.kill_switch,
             label,
         };
-        let status = {
-            let _action_guard = self.core.action_lock.lock().await;
-            if self.core.connect_epoch.load(Ordering::SeqCst) != epoch {
-                return Ok(disconnected_status());
-            }
-            tokio::task::spawn_blocking(move || {
-                Self::send_helper_request(client.as_ref(), &request, Duration::from_secs(5))
-            })
-            .await
-            .map_err(|e| Error::Helper(format!("helper task failed: {e}")))??
-        };
-
-        let _ = self.update_settings(|settings| {
-            settings.last_server_id = Some(server.id);
-            settings.recent.retain(|id| *id != server.id);
-            settings.recent.insert(0, server.id);
-            settings.recent.truncate(10);
-        });
-        Ok(status)
+        let _action_guard = self.core.action_lock.lock().await;
+        if self.core.connect_epoch.load(Ordering::SeqCst) != epoch {
+            return Ok(disconnected_status());
+        }
+        tokio::task::spawn_blocking(move || {
+            Self::send_helper_request(client.as_ref(), &request, Duration::from_secs(5))
+        })
+        .await
+        .map_err(|e| Error::Helper(format!("helper task failed: {e}")))?
     }
 
     /// Disconnects the tunnel and removes kill-switch rules. Guaranteed:
@@ -308,6 +539,7 @@ impl Service {
     /// dynamic WFP session (removing kill-switch filters).
     pub async fn disconnect(&self) -> Result<HelperStatus> {
         self.core.connect_epoch.fetch_add(1, Ordering::SeqCst);
+        self.cancel_scan();
         let Some(client) = self.helper_snapshot() else {
             return Ok(disconnected_status());
         };
@@ -353,6 +585,10 @@ impl Service {
                     label: None,
                     kill_switch_active: false,
                     restarts: 0,
+                    log: Vec::new(),
+                    winner: None,
+                    winner_protocol: None,
+                    exit_kind: None,
                 });
             }
             Self::send_helper_request(
@@ -365,6 +601,20 @@ impl Service {
         .await
         .ok()
         .flatten()
+        .inspect(|status| {
+            // Persist the smart-engine winning combo for the next
+            // connect on this network/protocol.
+            if let (Some(winner), Some(protocol)) = (&status.winner, status.winner_protocol) {
+                let key = format!("win|{}", protocol.key());
+                let current = self.settings();
+                if current.smart_winner(&key).as_ref() != Some(winner) {
+                    let winner = winner.clone();
+                    let _ = self.update_settings(|settings| {
+                        settings.save_smart_winner(&key, &winner);
+                    });
+                }
+            }
+        })
     }
 
     /// Stops the tunnel and shuts down the elevated helper. Safe to await
@@ -401,6 +651,10 @@ impl Service {
         let mut lines: Vec<String> = vec![
             format!("Badban {}", crate::VERSION),
             format!("sing-box {}", crate::ipc::SING_BOX_VERSION),
+            format!(
+                "aether {} (separate AGPL-3.0 process)",
+                crate::aether::AETHER_VERSION
+            ),
             String::new(),
             "== UI log ==".into(),
         ];

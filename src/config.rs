@@ -68,6 +68,9 @@ pub struct ConfigOptions {
     pub app_path: PathBuf,
     /// Exact path of the sing-box executable.
     pub engine_path: PathBuf,
+    /// Exact path of the Aether executable in Aether/combined mode;
+    /// its traffic must go direct or it would loop into its own TUN.
+    pub aether_path: Option<PathBuf>,
     /// Whether private/LAN destinations bypass the tunnel.
     pub allow_lan: bool,
     /// Engine log file (inside the protected data directory).
@@ -127,21 +130,58 @@ pub fn build_config(
     real_dns.sort();
     real_dns.dedup();
 
-    // Rule order is load-bearing. Only Badban/sing-box themselves go
-    // direct first (API + proxy + local-resolver traffic); then DNS is
-    // hijacked/rejected BEFORE the private/LAN rule. beta.8 put the
-    // LAN rule first, so with the default allow_lan=true every DNS
-    // query to a private router resolver (192.168.1.1, the common
-    // case) bypassed hijack-dns entirely: no fake-IP, DNS leaked to
-    // the router/ISP and filtered/poisoned answers made sites fail
-    // while the direct proxy probe still reported "Connected". The
-    // Python original, beta.7 and Android all hijack before private.
+    Ok(build_common(&outbounds, &real_dns, false, options))
+}
+
+/// Builds the sing-box configuration for Aether modes.
+///
+/// Direct or
+/// combined: the single outbound is SOCKS5 to the local Aether
+/// process (UDP rides SOCKS5 UDP ASSOCIATE into MASQUE/WireGuard, so
+/// there is no UDP reject rule) and the final outbound is still
+/// exactly one fixed "proxy" — no direct fallback inside sing-box.
+pub fn build_aether_config(socks_port: u16, options: &ConfigOptions) -> Result<Value> {
+    if socks_port == 0 {
+        return Err(Error::Validation("invalid Aether SOCKS5 port".into()));
+    }
+    if options.aether_path.is_none() {
+        return Err(Error::Validation(
+            "Aether config requires the Aether executable path".into(),
+        ));
+    }
+    let outbounds = vec![
+        json!({
+            "type": "socks",
+            "tag": "proxy",
+            "server": "127.0.0.1",
+            "server_port": socks_port,
+            "version": "5",
+            "connect_timeout": "8s",
+            "tcp_keep_alive": "30s",
+            "tcp_keep_alive_interval": "15s"
+        }),
+        json!({ "type": "direct", "tag": "direct" }),
+    ];
+    let real_dns: Vec<String> = vec!["msftconnecttest.com".into(), "msftncsi.com".into()];
+    Ok(build_common(&outbounds, &real_dns, true, options))
+}
+
+fn build_common(
+    outbounds: &[Value],
+    real_dns: &[String],
+    udp_allowed: bool,
+    options: &ConfigOptions,
+) -> Value {
+    let mut direct_paths: Vec<String> = vec![
+        options.app_path.to_string_lossy().into_owned(),
+        options.engine_path.to_string_lossy().into_owned(),
+    ];
+    if let Some(aether_path) = &options.aether_path {
+        direct_paths.push(aether_path.to_string_lossy().into_owned());
+    }
     let mut rules: Vec<Value> = vec![
         json!({
-            "process_path": [
-                options.app_path.to_string_lossy(),
-                options.engine_path.to_string_lossy()
-            ],
+            "process_path": direct_paths,
             "action": "route",
             "outbound": "direct"
         }),
@@ -156,9 +196,11 @@ pub fn build_config(
         }));
     }
     rules.push(json!({ "ip_version": 6, "action": "reject" }));
-    rules.push(json!({ "network": "udp", "action": "reject" }));
+    if !udp_allowed {
+        rules.push(json!({ "network": "udp", "action": "reject" }));
+    }
 
-    Ok(json!({
+    json!({
         "log": {
             "level": "warn",
             "timestamp": true,
@@ -203,7 +245,7 @@ pub fn build_config(
                 "store_fakeip": true
             }
         }
-    }))
+    })
 }
 
 #[cfg(test)]
@@ -222,6 +264,7 @@ mod tests {
         ConfigOptions {
             app_path: PathBuf::from(r"C:\Program Files\WindBro\WindBro.exe"),
             engine_path: PathBuf::from(r"C:\Program Files\WindBro\engine\sing-box.exe"),
+            aether_path: None,
             allow_lan,
             log_path: PathBuf::from(r"C:\ProgramData\WindBro\engine.log"),
             cache_path: PathBuf::from(r"C:\ProgramData\WindBro\cache.db"),
@@ -332,5 +375,42 @@ mod tests {
             password: Zeroizing::new(String::new()),
         };
         assert!(build_config(&host("ams-001.windscribe.com"), &empty, &options(true)).is_err());
+    }
+
+    #[test]
+    fn aether_config_is_socks_with_udp_and_direct_aether_process() {
+        let mut opts = options(true);
+        opts.aether_path = Some(PathBuf::from(r"C:\Program Files\WindBro\engine\aether.exe"));
+        let cfg = build_aether_config(1819, &opts).expect("aether config");
+        let text = cfg.to_string();
+        assert_eq!(cfg["outbounds"][0]["type"], "socks");
+        assert_eq!(cfg["outbounds"][0]["server"], "127.0.0.1");
+        assert_eq!(cfg["outbounds"][0]["server_port"], 1819);
+        assert_eq!(cfg["route"]["final"], "proxy");
+        // UDP must NOT be rejected: calls/games ride SOCKS5 UDP.
+        let rules = cfg["route"]["rules"].as_array().expect("rules");
+        assert!(
+            !rules.iter().any(|r| r.get("network") == Some(&json!("udp"))
+                && r.get("action") == Some(&json!("reject"))
+                && r.get("port").is_none()),
+            "{rules:?}"
+        );
+        // DNS hijack still precedes the private/LAN rule.
+        let hijack_pos = rules
+            .iter()
+            .position(|r| r.get("action") == Some(&json!("hijack-dns")))
+            .expect("hijack");
+        let private_pos = rules
+            .iter()
+            .position(|r| r.get("ip_is_private") == Some(&json!(true)))
+            .expect("private");
+        assert!(hijack_pos < private_pos);
+        // Aether itself goes direct by exact path, never process_name.
+        assert!(text.contains("aether.exe"), "{text}");
+        assert!(!text.contains("process_name"), "{text}");
+        assert!(!text.contains("urltest"), "{text}");
+        // No aether path / bad port are rejected.
+        assert!(build_aether_config(1819, &options(true)).is_err());
+        assert!(build_aether_config(0, &opts).is_err());
     }
 }

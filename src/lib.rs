@@ -5,7 +5,9 @@
 
 #![cfg_attr(test, allow(clippy::expect_used, clippy::unwrap_used, clippy::panic))]
 
+pub mod aether;
 pub mod api;
+pub mod bridge;
 pub mod config;
 pub mod error;
 pub mod flags;
@@ -16,6 +18,7 @@ pub mod models;
 pub mod ping;
 pub mod platform;
 pub mod redact;
+pub mod scanner;
 pub mod service;
 pub mod state;
 pub mod storage;
@@ -25,6 +28,9 @@ pub mod watchdog;
 
 #[cfg(feature = "gui")]
 pub mod ui;
+
+#[cfg(feature = "demo")]
+pub mod probe_cli;
 
 /// Application version.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -36,6 +42,10 @@ pub fn self_test() -> error::Result<String> {
     let mut lines: Vec<String> = Vec::new();
     lines.push(format!("Badban {VERSION}"));
     lines.push(format!("sing-box {}", ipc::SING_BOX_VERSION));
+    lines.push(format!(
+        "aether {} (separate AGPL-3.0 process)",
+        aether::AETHER_VERSION
+    ));
 
     // Flag assets.
     if flags::flag_svg("IR").is_none() || flags::flag_svg("UK").is_none() {
@@ -65,6 +75,7 @@ pub fn self_test() -> error::Result<String> {
         &config::ConfigOptions {
             app_path: PathBuf::from(r"C:\Program Files\WindBro\WindBro.exe"),
             engine_path: PathBuf::from(r"C:\Program Files\WindBro\engine\sing-box.exe"),
+            aether_path: None,
             allow_lan: true,
             log_path: PathBuf::from(r"C:\ProgramData\WindBro\engine.log"),
             cache_path: PathBuf::from(r"C:\ProgramData\WindBro\cache.db"),
@@ -81,6 +92,43 @@ pub fn self_test() -> error::Result<String> {
         ));
     }
     lines.push("sing-box config invariants: ok".into());
+
+    // Aether invariants: TLS verification mandatory, ECH/Tor/Psiphon
+    // never passed, SOCKS config allows UDP and routes Aether direct.
+    for protocol in aether::AetherProtocol::ALL {
+        let args =
+            aether::build_protocol_args(1819, "aether.toml", protocol, &aether::Attempt::default());
+        if !args.iter().any(|arg| arg == "--tls-verify")
+            || args.iter().any(|arg| arg.contains("ech"))
+            || args.iter().any(|arg| arg.contains("tor"))
+            || args.iter().any(|arg| arg.contains("psiphon"))
+        {
+            return Err(error::Error::Validation(
+                "Aether arguments violate TLS/ECH policy".into(),
+            ));
+        }
+    }
+    let aether_cfg = config::build_aether_config(
+        1819,
+        &config::ConfigOptions {
+            app_path: PathBuf::from(r"C:\Program Files\WindBro\Badban.exe"),
+            engine_path: PathBuf::from(r"C:\Program Files\WindBro\engine\sing-box.exe"),
+            aether_path: Some(PathBuf::from(r"C:\Program Files\WindBro\engine\aether.exe")),
+            allow_lan: true,
+            log_path: PathBuf::from(r"C:\ProgramData\WindBro\engine.log"),
+            cache_path: PathBuf::from(r"C:\ProgramData\WindBro\cache.db"),
+        },
+    )?;
+    let aether_text = aether_cfg.to_string();
+    if !aether_text.contains("\"type\":\"socks\"")
+        || aether_text.contains("process_name")
+        || !aether_text.contains("aether.exe")
+    {
+        return Err(error::Error::Validation(
+            "Aether sing-box config invariants are broken".into(),
+        ));
+    }
+    lines.push("aether invariants: ok".into());
 
     // Watchdog invariants: bounded backoff, death only after repeated
     // failures, manual disconnect disarms.
@@ -104,6 +152,9 @@ pub fn self_test() -> error::Result<String> {
     let dir = helper::engine_dir();
     if dir.join("sing-box.exe").exists() {
         helper::verify_engine(&dir)?;
+        if dir.join("aether.exe").exists() {
+            helper::verify_aether(&dir)?;
+        }
         lines.push("engine hashes: ok".into());
     } else {
         lines.push("engine hashes: skipped (engine not installed next to exe)".into());

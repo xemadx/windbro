@@ -13,11 +13,16 @@
 //!   helper exit. A failed connect never leaves the PC without internet.
 //! - A manual disconnect or newer connect aborts any in-flight attempt.
 
-use crate::config::{ConfigOptions, ResolvedHost, build_config};
+use crate::aether::{
+    AETHER_EXE_SHA256, AetherProtocol, Attempt, build_combined_args, build_protocol_args,
+    combined_deadline, smart_attempt_deadline, wg_strong_attempt_deadline,
+};
+use crate::bridge::{ConnectBridge, socks_warp_probe};
+use crate::config::{ConfigOptions, ResolvedHost, build_aether_config, build_config};
 use crate::error::{Error, Result};
 use crate::ipc::{
-    HelperRequest, HelperResponse, HelperStatus, LIBCRONET_SHA256, SING_BOX_EXE_SHA256,
-    WINTUN_DLL_SHA256,
+    ConnectPlan, HelperRequest, HelperResponse, HelperStatus, LIBCRONET_SHA256,
+    SING_BOX_EXE_SHA256, WINTUN_DLL_SHA256,
 };
 use crate::models::ProxyCreds;
 use crate::redact::redact_line;
@@ -34,7 +39,7 @@ use std::time::{Duration, Instant};
 
 /// Maximum time to wait for one sing-box instance's TUN adapter.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
-/// Overall establishment budget across candidate hosts.
+/// Overall establishment budget across candidate Windscribe hosts.
 const CONNECT_BUDGET: Duration = Duration::from_secs(75);
 /// Idle time in Disconnected/Failed with no requests before helper exits.
 const IDLE_EXIT_AFTER: Duration = Duration::from_secs(90);
@@ -110,6 +115,14 @@ pub fn verify_engine(dir: &Path) -> Result<PathBuf> {
         "libcronet.dll",
     )?;
     verify_file(&dir.join("wintun.dll"), WINTUN_DLL_SHA256, "wintun.dll")?;
+    Ok(exe)
+}
+
+/// Verifies the bundled unmodified Aether binary against its pinned
+/// hash. Aether is a separate AGPL-3.0 process, never linked in.
+pub fn verify_aether(dir: &Path) -> Result<PathBuf> {
+    let exe = dir.join("aether.exe");
+    verify_file(&exe, AETHER_EXE_SHA256, "aether.exe")?;
     Ok(exe)
 }
 
@@ -270,10 +283,27 @@ where
     }
 }
 
+enum TargetKind {
+    Aether {
+        protocol: AetherProtocol,
+        attempts: Vec<Attempt>,
+        strong_wireguard: bool,
+    },
+    Windscribe {
+        hostnames: Vec<String>,
+        creds: ProxyCreds,
+    },
+    Combined {
+        hostnames: Vec<String>,
+        creds: ProxyCreds,
+    },
+}
+
 struct Target {
-    hostnames: Vec<String>,
+    kind: TargetKind,
     pinned: Option<ResolvedHost>,
-    creds: ProxyCreds,
+    winner: Option<Attempt>,
+    socks_port: Option<u16>,
     allow_lan: bool,
     kill_switch: bool,
     label: String,
@@ -285,6 +315,9 @@ struct Inner {
     child: Option<Child>,
     child_generation: u64,
     job: Option<crate::platform::JobGuard>,
+    aether_child: Option<Child>,
+    aether_job: Option<crate::platform::JobGuard>,
+    bridge: Option<ConnectBridge>,
     kill_switch: Option<crate::platform::KillSwitchGuard>,
     kill_switch_generation: u64,
     target: Option<Target>,
@@ -292,6 +325,10 @@ struct Inner {
     generation: u64,
     restarts: u32,
     last_activity: Instant,
+    log: Vec<String>,
+    winner: Option<Attempt>,
+    winner_protocol: Option<AetherProtocol>,
+    exit_kind: Option<String>,
 }
 
 /// Shared helper state.
@@ -312,6 +349,9 @@ impl Helper {
                 child: None,
                 child_generation: 0,
                 job: None,
+                aether_child: None,
+                aether_job: None,
+                bridge: None,
                 kill_switch: None,
                 kill_switch_generation: 0,
                 target: None,
@@ -319,6 +359,10 @@ impl Helper {
                 generation: 0,
                 restarts: 0,
                 last_activity: Instant::now(),
+                log: Vec::new(),
+                winner: None,
+                winner_protocol: None,
+                exit_kind: None,
             })),
             runtime,
         }
@@ -355,6 +399,23 @@ impl Helper {
             label: inner.label.clone(),
             kill_switch_active: inner.kill_switch.is_some(),
             restarts: inner.restarts,
+            log: inner.log.clone(),
+            winner: inner.winner.clone(),
+            winner_protocol: inner.winner_protocol,
+            exit_kind: inner.exit_kind.clone(),
+        }
+    }
+
+    /// Appends a redacted progress line for the UI log (and the
+    /// diagnostics helper log). Bounded so status stays small.
+    fn push_log(&self, line: &str) {
+        let clean: String = redact_line(line, &[]).chars().take(240).collect();
+        helper_log(&clean);
+        let mut inner = self.lock();
+        inner.log.push(clean);
+        if inner.log.len() > 60 {
+            let extra = inner.log.len() - 60;
+            inner.log.drain(..extra);
         }
     }
 
@@ -370,15 +431,31 @@ impl Helper {
         self.touch();
         let result = match request {
             HelperRequest::Connect {
-                hostnames,
-                creds,
+                plan,
                 allow_lan,
                 kill_switch,
                 label,
             } => self.start_connect(Target {
-                hostnames,
+                kind: match plan {
+                    ConnectPlan::Aether {
+                        protocol,
+                        attempts,
+                        strong_wireguard,
+                    } => TargetKind::Aether {
+                        protocol,
+                        attempts,
+                        strong_wireguard,
+                    },
+                    ConnectPlan::Windscribe { hostnames, creds } => {
+                        TargetKind::Windscribe { hostnames, creds }
+                    }
+                    ConnectPlan::Combined { hostnames, creds } => {
+                        TargetKind::Combined { hostnames, creds }
+                    }
+                },
                 pinned: None,
-                creds,
+                winner: None,
+                socks_port: None,
                 allow_lan,
                 kill_switch,
                 label,
@@ -400,14 +477,32 @@ impl Helper {
     }
 
     fn start_connect(&self, target: Target) -> Result<HelperStatus> {
-        if target.hostnames.is_empty() || target.hostnames.len() > 4 {
-            return Err(Error::Validation("invalid host count".into()));
+        // The helper treats IPC input as untrusted: re-validate the
+        // whole plan before touching any engine.
+        match &target.kind {
+            TargetKind::Aether { attempts, .. } => {
+                if attempts.is_empty() || attempts.len() > 12 {
+                    return Err(Error::Validation("invalid attempt count".into()));
+                }
+                if attempts.iter().any(|attempt| !attempt.is_valid()) {
+                    return Err(Error::Validation("invalid Aether attempt".into()));
+                }
+            }
+            TargetKind::Windscribe { hostnames, creds }
+            | TargetKind::Combined { hostnames, creds } => {
+                if hostnames.is_empty() || hostnames.len() > 4 {
+                    return Err(Error::Validation("invalid host count".into()));
+                }
+                for hostname in hostnames {
+                    validate_proxy_hostname(hostname)?;
+                }
+                if creds.username.is_empty() || creds.password.is_empty() {
+                    return Err(Error::Validation("proxy credentials are empty".into()));
+                }
+            }
         }
-        for hostname in &target.hostnames {
-            validate_proxy_hostname(hostname)?;
-        }
-        if target.creds.username.is_empty() || target.creds.password.is_empty() {
-            return Err(Error::Validation("proxy credentials are empty".into()));
+        if target.label.chars().count() > 200 {
+            return Err(Error::Validation("label too long".into()));
         }
 
         let (generation, previous_generation, old_kill_switch) = {
@@ -418,6 +513,10 @@ impl Helper {
             inner.state = ConnectionState::Connecting;
             inner.label = Some(target.label.clone());
             inner.restarts = 0;
+            inner.log.clear();
+            inner.winner = None;
+            inner.winner_protocol = None;
+            inner.exit_kind = None;
             let old_ks = inner.kill_switch.take();
             inner.kill_switch_generation = inner.generation;
             inner.target = Some(target);
@@ -433,19 +532,157 @@ impl Helper {
 
     fn run_connect(&self, generation: u64, previous_generation: u64) {
         self.stop_child_up_to(previous_generation);
-        let candidates: Vec<String> = self
-            .lock()
-            .target
-            .as_ref()
-            .map_or_else(Vec::new, |t| t.hostnames.clone());
+        let outcome = self.establish(generation);
+        match outcome {
+            Ok(()) => self.spawn_supervisor(generation),
+            Err(error) => {
+                if !self.is_current(generation) {
+                    self.stop_child_exact(generation);
+                    return;
+                }
+                // Failed establishment must NEVER leave the user
+                // offline: stop engines, remove kill-switch filters
+                // and clear target state.
+                self.stop_child_exact(generation);
+                self.clear_kill_switch(None);
+                let message = error.to_string();
+                {
+                    let mut inner = self.lock();
+                    if inner.generation == generation && !inner.stopping {
+                        inner.state = ConnectionState::Failed {
+                            message: redact_line(&message, &[]),
+                        };
+                        inner.target = None;
+                    }
+                }
+                self.push_log(&format!("connect failed: {message}"));
+                crate::platform::flush_dns();
+            }
+        }
+    }
 
+    /// Establishment dispatch. Each path only reports Connected after
+    /// a real probe (proxy CONNECT or SOCKS5 WARP trace).
+    fn establish(&self, generation: u64) -> Result<()> {
+        enum Plan {
+            Aether(AetherProtocol, Vec<Attempt>, bool),
+            Windscribe(Vec<String>),
+            Combined(Vec<String>),
+        }
+        let plan = {
+            let inner = self.lock();
+            let target = inner.target.as_ref().ok_or(Error::Cancelled)?;
+            match &target.kind {
+                TargetKind::Aether {
+                    protocol,
+                    attempts,
+                    strong_wireguard,
+                } => Plan::Aether(*protocol, attempts.clone(), *strong_wireguard),
+                TargetKind::Windscribe { hostnames, .. } => Plan::Windscribe(hostnames.clone()),
+                TargetKind::Combined { hostnames, .. } => Plan::Combined(hostnames.clone()),
+            }
+        };
+        match plan {
+            Plan::Aether(protocol, attempts, strong) => {
+                let total = attempts.len();
+                let mut last_error: Option<Error> = None;
+                for (index, attempt) in attempts.into_iter().enumerate() {
+                    if !self.is_current(generation) {
+                        return Err(Error::Cancelled);
+                    }
+                    self.push_log(&format!(
+                        "Aether {} attempt {}/{}: endpoint={} combo={}",
+                        protocol.label(),
+                        index + 1,
+                        total,
+                        attempt.endpoint.as_deref().unwrap_or("auto-scan"),
+                        attempt.combo_label()
+                    ));
+                    match self.launch_aether_attempt(generation, protocol, &attempt, strong) {
+                        Ok(()) => return Ok(()),
+                        Err(error) => {
+                            if !self.is_current(generation) || error.is_fatal() {
+                                return Err(error);
+                            }
+                            self.push_log(&format!(
+                                "attempt {} failed: {}",
+                                index + 1,
+                                redact_line(&error.to_string(), &[])
+                            ));
+                            last_error = Some(error);
+                            self.stop_child_exact(generation);
+                        }
+                    }
+                }
+                Err(last_error.unwrap_or_else(|| {
+                    Error::Engine(format!(
+                        "Aether {} could not connect with any combination",
+                        protocol.label()
+                    ))
+                }))
+            }
+            Plan::Windscribe(hostnames) => self.establish_windscribe(generation, &hostnames),
+            Plan::Combined(hostnames) => {
+                let deadline = Instant::now() + CONNECT_BUDGET + Duration::from_secs(120);
+                let mut last_error: Option<Error> = None;
+                for hostname in &hostnames {
+                    if !self.is_current(generation) {
+                        return Err(Error::Cancelled);
+                    }
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    let resolved = match resolve_host(hostname) {
+                        Ok(resolved) => resolved,
+                        Err(error) => {
+                            last_error = Some(error);
+                            continue;
+                        }
+                    };
+                    match self.launch_combined(generation, resolved) {
+                        Ok(()) => return Ok(()),
+                        Err(error) => {
+                            if !self.is_current(generation) || error.is_fatal() {
+                                return Err(error);
+                            }
+                            self.push_log(&format!(
+                                "combined Aether via {hostname} failed: {}",
+                                redact_line(&error.to_string(), &[])
+                            ));
+                            last_error = Some(error);
+                            self.stop_child_exact(generation);
+                        }
+                    }
+                }
+                // Automatic fallback to TCP-only Windscribe, exactly
+                // like Android: worst case is the old behaviour plus
+                // one bounded delay, and the UI log/label say so.
+                if !self.is_current(generation) {
+                    return Err(Error::Cancelled);
+                }
+                self.push_log(
+                    "combined Aether failed; falling back to TCP-only Windscribe (UDP off)",
+                );
+                let _ = last_error;
+                self.establish_windscribe(generation, &hostnames).map(|()| {
+                    let mut inner = self.lock();
+                    if inner.generation == generation {
+                        inner.exit_kind = Some("windscribe_tcp_fallback".into());
+                        if let Some(label) = inner.label.clone() {
+                            inner.label = Some(format!("{label} · TCP"));
+                        }
+                    }
+                })
+            }
+        }
+    }
+
+    fn establish_windscribe(&self, generation: u64, hostnames: &[String]) -> Result<()> {
         let deadline = Instant::now() + CONNECT_BUDGET;
         let mut last_error: Option<Error> = None;
-
-        for hostname in candidates {
+        for hostname in hostnames {
             if !self.is_current(generation) {
-                self.stop_child_exact(generation);
-                return;
+                return Err(Error::Cancelled);
             }
             if Instant::now() >= deadline {
                 last_error = Some(Error::Engine(
@@ -453,64 +690,32 @@ impl Helper {
                 ));
                 break;
             }
-            let resolved = resolve_host(&hostname);
-            let resolved = match resolved {
+            let resolved = match resolve_host(hostname) {
                 Ok(resolved) => resolved,
                 Err(error) => {
                     last_error = Some(error);
                     continue;
                 }
             };
-            if !self.is_current(generation) {
-                self.stop_child_exact(generation);
-                return;
-            }
-            match self.launch_and_probe(generation, resolved) {
-                Ok(()) => {
-                    self.spawn_supervisor(generation);
-                    return;
-                }
+            match self.launch_windscribe(generation, resolved) {
+                Ok(()) => return Ok(()),
                 Err(error) => {
-                    if !self.is_current(generation) {
-                        self.stop_child_exact(generation);
-                        return;
+                    if !self.is_current(generation) || error.is_fatal() {
+                        return Err(error);
                     }
-                    let fatal = error.is_fatal();
                     last_error = Some(error);
                     self.stop_child_exact(generation);
-                    if fatal {
-                        break;
-                    }
                 }
             }
         }
-
-        // Failed establishment must NEVER leave the user offline: stop the
-        // engine, remove kill-switch filters and clear target state.
-        if self.is_current(generation) {
-            self.stop_child_exact(generation);
-            self.clear_kill_switch(None);
-            let message = last_error.map_or_else(
-                || "no proxy host could be reached".into(),
-                |e| e.to_string(),
-            );
-            let mut inner = self.lock();
-            if inner.generation == generation && !inner.stopping {
-                inner.state = ConnectionState::Failed {
-                    message: redact_line(&message, &[]),
-                };
-                inner.target = None;
-            }
-            drop(inner);
-            crate::platform::flush_dns();
-        }
+        Err(last_error.unwrap_or_else(|| Error::Engine("no proxy host could be reached".into())))
     }
 
     /// Manual disconnect. Always wins over any in-flight connect/probe and
     /// removes every engine and kill-switch filter owned by this helper.
     pub fn disconnect(&self) -> HelperStatus {
         helper_log("disconnect requested");
-        let (child, job, kill_switch) = {
+        let (child, job, aether_child, aether_job, bridge, kill_switch) = {
             let mut inner = self.lock();
             inner.stopping = true;
             inner.generation += 1;
@@ -518,20 +723,26 @@ impl Helper {
             inner.state = ConnectionState::Disconnected;
             inner.label = None;
             inner.restarts = 0;
+            inner.exit_kind = None;
             (
                 inner.child.take(),
                 inner.job.take(),
+                inner.aether_child.take(),
+                inner.aether_job.take(),
+                inner.bridge.take(),
                 inner.kill_switch.take(),
             )
         };
         drop(kill_switch);
-        if let Some(mut child) = child {
-            let _ = child.kill();
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
+        drop(bridge);
+        if let Some(child) = child {
+            Self::kill_and_reap(child);
+        }
+        if let Some(child) = aether_child {
+            Self::kill_and_reap(child);
         }
         drop(job);
+        drop(aether_job);
         crate::platform::flush_dns();
         self.status()
     }
@@ -561,34 +772,57 @@ impl Helper {
         });
     }
 
+    /// Stops sing-box, Aether and the bridge owned by `generation`.
     fn stop_child_exact(&self, generation: u64) {
-        let (child, job) = {
+        let (child, job, aether_child, aether_job, bridge) = {
             let mut inner = self.lock();
             if inner.child_generation == generation {
-                (inner.child.take(), inner.job.take())
+                (
+                    inner.child.take(),
+                    inner.job.take(),
+                    inner.aether_child.take(),
+                    inner.aether_job.take(),
+                    inner.bridge.take(),
+                )
             } else {
-                (None, None)
+                (None, None, None, None, None)
             }
         };
+        drop(bridge);
         if let Some(child) = child {
             Self::kill_and_reap(child);
         }
+        if let Some(child) = aether_child {
+            Self::kill_and_reap(child);
+        }
         drop(job);
+        drop(aether_job);
     }
 
     fn stop_child_up_to(&self, generation: u64) {
-        let (child, job) = {
+        let (child, job, aether_child, aether_job, bridge) = {
             let mut inner = self.lock();
             if inner.child_generation <= generation {
-                (inner.child.take(), inner.job.take())
+                (
+                    inner.child.take(),
+                    inner.job.take(),
+                    inner.aether_child.take(),
+                    inner.aether_job.take(),
+                    inner.bridge.take(),
+                )
             } else {
-                (None, None)
+                (None, None, None, None, None)
             }
         };
+        drop(bridge);
         if let Some(child) = child {
             Self::kill_and_reap(child);
         }
+        if let Some(child) = aether_child {
+            Self::kill_and_reap(child);
+        }
         drop(job);
+        drop(aether_job);
     }
 
     fn sleep_while_current(&self, generation: u64, delay: Duration) -> bool {
@@ -605,16 +839,414 @@ impl Helper {
         }
     }
 
-    fn launch_and_probe(&self, generation: u64, resolved: ResolvedHost) -> Result<()> {
+    fn target_creds(&self) -> Result<ProxyCreds> {
+        let inner = self.lock();
+        let target = inner.target.as_ref().ok_or(Error::Cancelled)?;
+        match &target.kind {
+            TargetKind::Windscribe { creds, .. } | TargetKind::Combined { creds, .. } => {
+                Ok(creds.clone())
+            }
+            TargetKind::Aether { .. } => Err(Error::Cancelled),
+        }
+    }
+
+    fn target_flags(&self) -> Result<(bool, bool)> {
+        let inner = self.lock();
+        let target = inner.target.as_ref().ok_or(Error::Cancelled)?;
+        Ok((target.allow_lan, target.kill_switch))
+    }
+
+    /// Windscribe-only establishment (exact beta.9 path): sing-box
+    /// with the pinned HTTPS proxy, then a real CONNECT probe.
+    fn launch_windscribe(&self, generation: u64, resolved: ResolvedHost) -> Result<()> {
         if !self.is_current(generation) {
             return Err(Error::Cancelled);
         }
-        let (creds, allow_lan, want_kill_switch) = {
-            let inner = self.lock();
-            let target = inner.target.as_ref().ok_or(Error::Cancelled)?;
-            (target.creds.clone(), target.allow_lan, target.kill_switch)
-        };
+        let creds = self.target_creds()?;
+        let (allow_lan, want_kill_switch) = self.target_flags()?;
+        let dir = engine_dir();
+        let engine_exe = verify_engine(&dir)?;
+        let app_exe =
+            std::env::current_exe().map_err(|e| Error::io("resolve own executable path", e))?;
+        let data_dir = crate::platform::protected_data_dir()?;
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| Error::io("create protected data directory", e))?;
+        let config = build_config(
+            &resolved,
+            &creds,
+            &ConfigOptions {
+                app_path: app_exe,
+                engine_path: engine_exe,
+                aether_path: None,
+                allow_lan,
+                log_path: data_dir.join("engine.log"),
+                cache_path: data_dir.join("cache.db"),
+            },
+        )?;
+        helper_log(&format!(
+            "attempt gen={generation} host={} ip={}",
+            resolved.hostname, resolved.address
+        ));
+        self.start_singbox(
+            generation,
+            &config,
+            want_kill_switch,
+            None,
+            &[&creds.username, creds.password.as_str()],
+        )?;
 
+        let public_ip = match self.runtime.block_on(probe_public_ip(&resolved, &creds)) {
+            Ok(public_ip) => public_ip,
+            Err(error) => {
+                self.stop_child_exact(generation);
+                return Err(error);
+            }
+        };
+        self.finish_connected(
+            generation,
+            public_ip,
+            Some(resolved),
+            None,
+            None,
+            "windscribe",
+        )
+    }
+
+    /// Combined establishment: bridge -> Aether MASQUE h2 -> WARP,
+    /// verified through the SOCKS5 before sing-box/TUN come up, so a
+    /// failed attempt never touches routing or the kill switch.
+    fn launch_combined(&self, generation: u64, resolved: ResolvedHost) -> Result<()> {
+        if !self.is_current(generation) {
+            return Err(Error::Cancelled);
+        }
+        let creds = self.target_creds()?;
+        let bridge = ConnectBridge::start(&self.runtime, &resolved, creds)?;
+        let bridge_port = bridge.port();
+        {
+            let mut inner = self.lock();
+            if inner.generation != generation || inner.stopping || inner.target.is_none() {
+                drop(inner);
+                drop(bridge);
+                return Err(Error::Cancelled);
+            }
+            inner.child_generation = generation;
+            inner.bridge = Some(bridge);
+        }
+        let work_dir = Self::aether_work_dir()?;
+        let has_identity = crate::scanner::has_identity(&work_dir);
+        let socks_port = crate::scanner::free_port()?;
+        let args = build_combined_args(
+            bridge_port,
+            socks_port,
+            &crate::scanner::config_path(&work_dir).to_string_lossy(),
+        );
+        self.push_log(&format!(
+            "combined Aether via {} (bridge 127.0.0.1:{bridge_port})",
+            resolved.hostname
+        ));
+        let trace = self.start_aether(
+            generation,
+            &args,
+            &work_dir,
+            socks_port,
+            combined_deadline(has_identity),
+            false,
+        )?;
+        self.start_aether_singbox(generation, socks_port)?;
+        self.finish_connected(
+            generation,
+            Some(trace.ip),
+            Some(resolved),
+            None,
+            None,
+            "warp",
+        )
+    }
+
+    /// One direct Aether attempt from the smart/strong ladder.
+    fn launch_aether_attempt(
+        &self,
+        generation: u64,
+        protocol: AetherProtocol,
+        attempt: &Attempt,
+        strong_wireguard: bool,
+    ) -> Result<()> {
+        if !self.is_current(generation) {
+            return Err(Error::Cancelled);
+        }
+        let work_dir = Self::aether_work_dir()?;
+        let has_identity = crate::scanner::has_identity(&work_dir);
+        let socks_port = crate::scanner::free_port()?;
+        let args = build_protocol_args(
+            socks_port,
+            &crate::scanner::config_path(&work_dir).to_string_lossy(),
+            protocol,
+            attempt,
+        );
+        let deadline = if strong_wireguard && protocol == AetherProtocol::Wireguard {
+            wg_strong_attempt_deadline(has_identity)
+        } else {
+            smart_attempt_deadline(protocol, has_identity)
+        };
+        let trace = self.start_aether(
+            generation,
+            &args,
+            &work_dir,
+            socks_port,
+            deadline,
+            strong_wireguard && protocol == AetherProtocol::Wireguard,
+        )?;
+        self.start_aether_singbox(generation, socks_port)?;
+        self.finish_connected(
+            generation,
+            Some(trace.ip),
+            None,
+            Some(attempt.clone()),
+            Some(protocol),
+            "warp",
+        )
+    }
+
+    fn aether_work_dir() -> Result<PathBuf> {
+        let data_dir = crate::platform::protected_data_dir()?;
+        let work_dir = data_dir.join("aether");
+        std::fs::create_dir_all(&work_dir)
+            .map_err(|e| Error::io("create Aether data directory", e))?;
+        Ok(work_dir)
+    }
+
+    /// Spawns the unmodified Aether binary and waits until its SOCKS5
+    /// proves a real WARP exit (TCP + TLS + trace), the process dies,
+    /// the deadline passes, or the user cancels.
+    fn start_aether(
+        &self,
+        generation: u64,
+        args: &[String],
+        work_dir: &Path,
+        socks_port: u16,
+        deadline: Duration,
+        strong_wireguard: bool,
+    ) -> Result<crate::aether::WarpTrace> {
+        let dir = engine_dir();
+        let aether_exe = verify_aether(&dir)?;
+        // sing-box must also be intact before we invest in Aether.
+        let _ = verify_engine(&dir)?;
+        let mut command = crate::scanner::aether_command(&aether_exe, args, work_dir);
+        if strong_wireguard {
+            // Declare a silent tunnel stale sooner and do not park a
+            // failed endpoint while Badban rotates endpoints itself.
+            command
+                .env("AETHER_WG_STALE_SECS", "8")
+                .env("AETHER_WG_ENDPOINT_COOLDOWN_SECS", "30");
+        }
+        let mut child = command.spawn().map_err(|e| Error::io("start Aether", e))?;
+        let last_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let mut pipes: Vec<Box<dyn Read + Send>> = Vec::new();
+        if let Some(stdout) = child.stdout.take() {
+            pipes.push(Box::new(stdout));
+        }
+        if let Some(stderr) = child.stderr.take() {
+            pipes.push(Box::new(stderr));
+        }
+        for pipe in pipes {
+            let sink = Arc::clone(&last_lines);
+            let helper = self.clone();
+            std::thread::spawn(move || {
+                let reader = BufReader::new(pipe);
+                for line in reader.lines() {
+                    let Ok(raw) = line else { break };
+                    let clean = redact_line(&strip_ansi(&raw), &[]);
+                    {
+                        let mut guard = match sink.lock() {
+                            Ok(guard) => guard,
+                            Err(poisoned) => poisoned.into_inner(),
+                        };
+                        guard.push(clean.chars().take(220).collect());
+                        if guard.len() > 24 {
+                            let extra = guard.len() - 24;
+                            guard.drain(..extra);
+                        }
+                    }
+                    if clean.contains("WARN")
+                        || clean.contains("ERROR")
+                        || clean.contains("candidate ok")
+                        || clean.contains("best gateway")
+                        || clean.contains("selected")
+                    {
+                        helper.push_log(&format!("aether: {clean}"));
+                    } else {
+                        helper_log(&format!("aether: {clean}"));
+                    }
+                }
+            });
+        }
+        let job = crate::platform::JobGuard::assign(&child);
+        {
+            let mut inner = self.lock();
+            if inner.generation != generation || inner.stopping || inner.target.is_none() {
+                drop(inner);
+                Self::kill_and_reap(child);
+                drop(job);
+                return Err(Error::Cancelled);
+            }
+            inner.child_generation = generation;
+            let old_job = inner.aether_job.take();
+            inner.aether_job = job;
+            if let Some(old) = inner.aether_child.replace(child) {
+                Self::kill_and_reap(old);
+            }
+            drop(old_job);
+            if let Some(target) = inner.target.as_mut() {
+                target.socks_port = Some(socks_port);
+            }
+        }
+
+        let deadline_at = Instant::now() + deadline;
+        let mut last_error = "no attempt".to_owned();
+        loop {
+            if !self.is_current(generation) {
+                self.stop_child_exact(generation);
+                return Err(Error::Cancelled);
+            }
+            let exited: Option<String> = {
+                let mut inner = self.lock();
+                inner
+                    .aether_child
+                    .as_mut()
+                    .and_then(|child| child.try_wait().ok().flatten())
+                    .map(|status| status.to_string())
+            };
+            if let Some(status) = exited {
+                let tail = last_log_summary(&last_lines);
+                self.stop_child_exact(generation);
+                return Err(Error::Engine(format!("Aether exited ({status}){tail}")));
+            }
+            if Instant::now() >= deadline_at {
+                let tail = last_log_summary(&last_lines);
+                self.stop_child_exact(generation);
+                return Err(Error::Engine(format!(
+                    "Aether not ready within {}s (last: {last_error}){tail}",
+                    deadline.as_secs()
+                )));
+            }
+            let remaining = deadline_at.saturating_duration_since(Instant::now());
+            match self.runtime.block_on(socks_warp_probe(
+                socks_port,
+                Duration::from_secs(10).min(remaining.max(Duration::from_secs(1))),
+            )) {
+                Ok(trace) if trace.warp_on => {
+                    self.push_log(&format!(
+                        "Aether ready: WARP exit {} loc={}",
+                        trace.ip,
+                        trace.loc.as_deref().unwrap_or("?")
+                    ));
+                    return Ok(trace);
+                }
+                Ok(trace) => {
+                    let ip = trace.ip;
+                    self.stop_child_exact(generation);
+                    return Err(Error::Engine(format!(
+                        "Aether SOCKS5 exit is not WARP (warp=off ip={ip})"
+                    )));
+                }
+                Err(error) => {
+                    last_error = redact_line(&error.to_string(), &[]);
+                }
+            }
+            if !self.sleep_while_current(generation, Duration::from_millis(1500)) {
+                self.stop_child_exact(generation);
+                return Err(Error::Cancelled);
+            }
+        }
+    }
+
+    /// sing-box in Aether/combined mode: TUN -> SOCKS5 -> Aether.
+    fn start_aether_singbox(&self, generation: u64, socks_port: u16) -> Result<()> {
+        let (allow_lan, want_kill_switch) = self.target_flags()?;
+        let dir = engine_dir();
+        let engine_exe = verify_engine(&dir)?;
+        let aether_exe = verify_aether(&dir)?;
+        let app_exe =
+            std::env::current_exe().map_err(|e| Error::io("resolve own executable path", e))?;
+        let data_dir = crate::platform::protected_data_dir()?;
+        std::fs::create_dir_all(&data_dir)
+            .map_err(|e| Error::io("create protected data directory", e))?;
+        let config = build_aether_config(
+            socks_port,
+            &ConfigOptions {
+                app_path: app_exe,
+                engine_path: engine_exe,
+                aether_path: Some(aether_exe.clone()),
+                allow_lan,
+                log_path: data_dir.join("engine.log"),
+                cache_path: data_dir.join("cache.db"),
+            },
+        )?;
+        self.start_singbox(
+            generation,
+            &config,
+            want_kill_switch,
+            Some(&aether_exe),
+            &[],
+        )
+    }
+
+    fn finish_connected(
+        &self,
+        generation: u64,
+        public_ip: Option<String>,
+        pinned: Option<ResolvedHost>,
+        winner: Option<Attempt>,
+        winner_protocol: Option<AetherProtocol>,
+        exit_kind: &str,
+    ) -> Result<()> {
+        let mut inner = self.lock();
+        if inner.generation != generation || inner.stopping || inner.target.is_none() {
+            drop(inner);
+            self.stop_child_exact(generation);
+            return Err(Error::Cancelled);
+        }
+        if let Some(target) = inner.target.as_mut() {
+            if let Some(resolved) = pinned {
+                let hostname = resolved.hostname.clone();
+                target.pinned = Some(resolved);
+                match &mut target.kind {
+                    TargetKind::Windscribe { hostnames, .. }
+                    | TargetKind::Combined { hostnames, .. } => {
+                        *hostnames = vec![hostname];
+                    }
+                    TargetKind::Aether { .. } => {}
+                }
+            }
+            if let Some(attempt) = &winner {
+                target.winner = Some(attempt.clone());
+            }
+        }
+        if winner.is_some() {
+            inner.winner = winner;
+            inner.winner_protocol = winner_protocol;
+        }
+        inner.exit_kind = Some(exit_kind.to_owned());
+        helper_log("connected: real probe succeeded");
+        inner.state = ConnectionState::Connected { public_ip };
+        Ok(())
+    }
+
+    /// Spawns sing-box with `config`, waits for the real TUN adapter,
+    /// installs the kill switch scoped to it. State stays Connecting;
+    /// the caller probes and calls `finish_connected`.
+    fn start_singbox(
+        &self,
+        generation: u64,
+        config: &serde_json::Value,
+        want_kill_switch: bool,
+        aether_exe: Option<&Path>,
+        redact_secrets: &[&str],
+    ) -> Result<()> {
+        if !self.is_current(generation) {
+            return Err(Error::Cancelled);
+        }
+        let allow_lan = self.target_flags()?.0;
         let dir = engine_dir();
         let engine_exe = verify_engine(&dir)?;
         let app_exe =
@@ -623,26 +1255,8 @@ impl Helper {
         std::fs::create_dir_all(&data_dir)
             .map_err(|e| Error::io("create protected data directory", e))?;
         let log_path = data_dir.join("engine.log");
-        let cache_path = data_dir.join("cache.db");
-
-        if !self.is_current(generation) {
-            return Err(Error::Cancelled);
-        }
-
-        let config = build_config(
-            &resolved,
-            &creds,
-            &ConfigOptions {
-                app_path: app_exe.clone(),
-                engine_path: engine_exe.clone(),
-                allow_lan,
-                log_path: log_path.clone(),
-                cache_path,
-            },
-        )?;
         let config_text =
-            serde_json::to_string(&config).map_err(|e| Error::json("serialize config", e))?;
-
+            serde_json::to_string(config).map_err(|e| Error::json("serialize config", e))?;
         let run_dir = data_dir.join("run");
         std::fs::create_dir_all(&run_dir).map_err(|e| Error::io("create run directory", e))?;
         let config_path = run_dir.join(format!(
@@ -652,17 +1266,9 @@ impl Helper {
         ));
         crate::platform::write_protected_file(&config_path, config_text.as_bytes())?;
         let config_guard = ConfigFileGuard(config_path.clone());
-
         run_engine_check(&engine_exe, &config_path)?;
-
-        // Start each attempt with a clean log so failure reports only show
-        // this attempt's real errors (never stale lines from a prior run).
         let _ = std::fs::remove_file(&log_path);
 
-        helper_log(&format!(
-            "attempt gen={generation} host={} ip={}",
-            resolved.hostname, resolved.address
-        ));
         let mut command = Command::new(&engine_exe);
         command
             .arg("run")
@@ -679,14 +1285,14 @@ impl Helper {
         let stderr_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         if let Some(pipe) = child.stderr.take() {
             let sink = Arc::clone(&stderr_lines);
-            let password = creds.password.to_string();
-            let username = creds.username.clone();
+            let secrets: Vec<String> = redact_secrets.iter().map(|s| (*s).to_owned()).collect();
             std::thread::spawn(move || {
                 let reader = BufReader::new(pipe);
                 for line in reader.lines() {
                     let Ok(raw) = line else { break };
                     let clean = strip_ansi(&raw);
-                    let clean = redact_line(&clean, &[&password, &username]);
+                    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+                    let clean = redact_line(&clean, &secret_refs);
                     let mut guard = match sink.lock() {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
@@ -700,8 +1306,7 @@ impl Helper {
             });
         }
         let job = crate::platform::JobGuard::assign(&child);
-
-        let (old_child, old_job) = {
+        {
             let mut inner = self.lock();
             if inner.generation != generation || inner.stopping || inner.target.is_none() {
                 drop(inner);
@@ -712,15 +1317,13 @@ impl Helper {
             inner.child_generation = generation;
             let old_job = inner.job.take();
             inner.job = job;
-            (inner.child.replace(child), old_job)
-        };
-        if let Some(oc) = old_child {
-            Self::kill_and_reap(oc);
+            if let Some(old) = inner.child.replace(child) {
+                Self::kill_and_reap(old);
+            }
+            drop(old_job);
         }
-        drop(old_job);
 
-        let detail_now = |creds: &ProxyCreds| -> String {
-            let from_log = log_tail(&log_path, 4, creds);
+        let detail_now = || -> String {
             let from_err = {
                 let guard = match stderr_lines.lock() {
                     Ok(g) => g,
@@ -732,6 +1335,7 @@ impl Helper {
                     format!("stderr: {}", guard.join(" | "))
                 }
             };
+            let from_log = log_tail_secrets(&log_path, 4, redact_secrets);
             let combined = if from_log.is_empty() {
                 from_err
             } else if from_err.is_empty() {
@@ -763,7 +1367,7 @@ impl Helper {
             };
             if let Some(status) = exited {
                 self.stop_child_exact(generation);
-                let tail = detail_now(&creds);
+                let tail = detail_now();
                 helper_log(&format!("sing-box exited ({status}){tail}"));
                 return Err(Error::Engine(format!(
                     "sing-box exited during startup ({status}){tail}"
@@ -776,7 +1380,7 @@ impl Helper {
             }
             if started.elapsed() >= STARTUP_TIMEOUT {
                 self.stop_child_exact(generation);
-                let tail = detail_now(&creds);
+                let tail = detail_now();
                 helper_log(&format!("tun not ready{tail}"));
                 return Err(Error::Engine(format!(
                     "tunnel adapter did not become ready in time{tail}"
@@ -784,25 +1388,20 @@ impl Helper {
             }
             std::thread::sleep(Duration::from_millis(150));
         };
-
-        // Engine has read its config and built the TUN adapter: remove the
-        // credential-bearing file immediately.
         drop(config_guard);
 
-        // Install a fresh kill switch scoped to THIS TUN interface index.
-        // The old session must be closed BEFORE adding the new sublayer so
-        // `FwpmSubLayerAdd0` never collides with an existing SUBLAYER_KEY.
-        // TUN routes are already live here, so dropping the old block filter
-        // cannot leak traffic outside the tunnel.
         self.clear_kill_switch(None);
         if !self.is_current(generation) {
             self.stop_child_exact(generation);
             return Err(Error::Cancelled);
         }
+        let extra_paths: Vec<PathBuf> =
+            aether_exe.map_or_else(Vec::new, |path| vec![path.to_path_buf()]);
         let new_guard = if want_kill_switch {
             match crate::platform::KillSwitchGuard::apply(
                 &engine_exe,
                 &app_exe,
+                &extra_paths,
                 tun_index,
                 allow_lan,
             ) {
@@ -830,32 +1429,14 @@ impl Helper {
             self.clear_kill_switch(Some(generation));
             return Err(Error::Cancelled);
         }
-
-        let public_ip = match self.runtime.block_on(probe_public_ip(&resolved, &creds)) {
-            Ok(public_ip) => public_ip,
-            Err(error) => {
-                self.stop_child_exact(generation);
-                return Err(error);
-            }
-        };
-
-        let mut inner = self.lock();
-        if inner.generation != generation || inner.stopping || inner.target.is_none() {
-            drop(inner);
-            self.stop_child_exact(generation);
-            return Err(Error::Cancelled);
-        }
-        if let Some(target) = inner.target.as_mut() {
-            let hostname = resolved.hostname.clone();
-            target.pinned = Some(resolved);
-            target.hostnames = vec![hostname];
-        }
-        helper_log("connected: proxy probe succeeded");
-        inner.state = ConnectionState::Connected { public_ip };
         Ok(())
     }
 
     fn spawn_supervisor(&self, generation: u64) {
+        enum Probe {
+            Proxy(ResolvedHost, ProxyCreds),
+            Socks(u16),
+        }
         let helper = self.clone();
         std::thread::spawn(move || {
             let initial_ip = match &helper.lock().state {
@@ -872,12 +1453,21 @@ impl Helper {
                         watchdog.disarm();
                         return;
                     }
-                    let alive = inner.child_generation == generation
+                    let singbox_alive = inner.child_generation == generation
                         && inner
                             .child
                             .as_mut()
                             .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-                    (inner.state.clone(), alive)
+                    let needs_aether = inner.target.as_ref().is_some_and(|target| {
+                        !matches!(target.kind, TargetKind::Windscribe { .. })
+                            && inner.exit_kind.as_deref() != Some("windscribe_tcp_fallback")
+                    });
+                    let aether_alive = !needs_aether
+                        || inner
+                            .aether_child
+                            .as_mut()
+                            .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+                    (inner.state.clone(), singbox_alive && aether_alive)
                 };
                 if matches!(
                     state,
@@ -895,20 +1485,50 @@ impl Helper {
                 if !state.is_connected() || Instant::now() < next_probe {
                     continue;
                 }
-                let probe_target = {
+                let probe = {
                     let inner = helper.lock();
                     inner.target.as_ref().and_then(|target| {
-                        target
-                            .pinned
-                            .clone()
-                            .map(|pinned| (pinned, target.creds.clone()))
+                        let socks = target.socks_port;
+                        match &target.kind {
+                            TargetKind::Aether { .. } => socks.map(Probe::Socks),
+                            TargetKind::Combined { creds, .. }
+                                if inner.exit_kind.as_deref()
+                                    != Some("windscribe_tcp_fallback") =>
+                            {
+                                socks.map(Probe::Socks).or_else(|| {
+                                    target
+                                        .pinned
+                                        .clone()
+                                        .map(|pinned| Probe::Proxy(pinned, creds.clone()))
+                                })
+                            }
+                            TargetKind::Windscribe { creds, .. }
+                            | TargetKind::Combined { creds, .. } => target
+                                .pinned
+                                .clone()
+                                .map(|pinned| Probe::Proxy(pinned, creds.clone())),
+                        }
                     })
                 };
-                let Some((pinned, creds)) = probe_target else {
+                let Some(probe) = probe else {
                     next_probe = Instant::now() + crate::watchdog::PROBE_INTERVAL;
                     continue;
                 };
-                let result = helper.runtime.block_on(probe_public_ip(&pinned, &creds));
+                let result = match probe {
+                    Probe::Proxy(pinned, creds) => {
+                        helper.runtime.block_on(probe_public_ip(&pinned, &creds))
+                    }
+                    Probe::Socks(port) => helper
+                        .runtime
+                        .block_on(socks_warp_probe(port, crate::watchdog::PROBE_TIMEOUT))
+                        .and_then(|trace| {
+                            if trace.warp_on {
+                                Ok(Some(trace.ip))
+                            } else {
+                                Err(Error::Engine("WARP exit lost".into()))
+                            }
+                        }),
+                };
                 if !helper.is_current(generation) {
                     watchdog.disarm();
                     return;
@@ -932,7 +1552,7 @@ impl Helper {
                             if !helper.reconnect(
                                 generation,
                                 &mut watchdog,
-                                "the proxy stopped answering",
+                                "the tunnel stopped answering",
                             ) {
                                 return;
                             }
@@ -977,15 +1597,7 @@ impl Helper {
                 watchdog.disarm();
                 return false;
             }
-            let resolved = {
-                let inner = self.lock();
-                inner.target.as_ref().and_then(|t| t.pinned.clone())
-            };
-            let Some(resolved) = resolved else {
-                watchdog.disarm();
-                return false;
-            };
-            match self.launch_and_probe(generation, resolved) {
+            match self.relaunch_current(generation) {
                 Ok(()) => {
                     let public_ip = match &self.lock().state {
                         ConnectionState::Connected { public_ip } => public_ip.clone(),
@@ -1006,6 +1618,71 @@ impl Helper {
                         watchdog.disarm();
                         return false;
                     }
+                }
+            }
+        }
+    }
+
+    /// Reconnects exactly what was connected: the winning Aether
+    /// combo, the pinned combined host (with TCP fallback), or the
+    /// pinned Windscribe host. The exit never silently changes.
+    fn relaunch_current(&self, generation: u64) -> Result<()> {
+        enum Relaunch {
+            Aether(AetherProtocol, Attempt, bool),
+            Windscribe(ResolvedHost),
+            Combined(ResolvedHost),
+        }
+        let relaunch = {
+            let inner = self.lock();
+            let target = inner.target.as_ref().ok_or(Error::Cancelled)?;
+            match &target.kind {
+                TargetKind::Aether {
+                    protocol,
+                    attempts,
+                    strong_wireguard,
+                } => {
+                    let attempt = target
+                        .winner
+                        .clone()
+                        .or_else(|| attempts.first().cloned())
+                        .ok_or(Error::Cancelled)?;
+                    Relaunch::Aether(*protocol, attempt, *strong_wireguard)
+                }
+                TargetKind::Windscribe { .. } => {
+                    Relaunch::Windscribe(target.pinned.clone().ok_or(Error::Cancelled)?)
+                }
+                TargetKind::Combined { .. } => {
+                    let pinned = target.pinned.clone().ok_or(Error::Cancelled)?;
+                    if inner.exit_kind.as_deref() == Some("windscribe_tcp_fallback") {
+                        Relaunch::Windscribe(pinned)
+                    } else {
+                        Relaunch::Combined(pinned)
+                    }
+                }
+            }
+        };
+        match relaunch {
+            Relaunch::Aether(protocol, attempt, strong) => {
+                self.launch_aether_attempt(generation, protocol, &attempt, strong)
+            }
+            Relaunch::Windscribe(resolved) => self.launch_windscribe(generation, resolved),
+            Relaunch::Combined(resolved) => {
+                let hostname = resolved.hostname.clone();
+                match self.launch_combined(generation, resolved.clone()) {
+                    Ok(()) => Ok(()),
+                    Err(error) if !error.is_fatal() && self.is_current(generation) => {
+                        self.push_log(&format!(
+                            "combined reconnect via {hostname} failed; falling back to TCP-only Windscribe"
+                        ));
+                        self.stop_child_exact(generation);
+                        self.launch_windscribe(generation, resolved).map(|()| {
+                            let mut inner = self.lock();
+                            if inner.generation == generation {
+                                inner.exit_kind = Some("windscribe_tcp_fallback".into());
+                            }
+                        })
+                    }
+                    Err(error) => Err(error),
                 }
             }
         }
@@ -1081,7 +1758,7 @@ fn kill_child_now(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn strip_ansi(input: &str) -> String {
+pub(crate) fn strip_ansi(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1101,7 +1778,26 @@ fn strip_ansi(input: &str) -> String {
     out
 }
 
-fn log_tail(log_path: &Path, max_lines: usize, creds: &ProxyCreds) -> String {
+fn last_log_summary(lines: &Arc<Mutex<Vec<String>>>) -> String {
+    let guard = match lines.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let summary = guard
+        .iter()
+        .rev()
+        .find(|line| line.contains("WARN") || line.contains("ERROR"))
+        .or_else(|| guard.last())
+        .cloned()
+        .unwrap_or_default();
+    if summary.is_empty() {
+        String::new()
+    } else {
+        format!(" — {}", summary.chars().take(240).collect::<String>())
+    }
+}
+
+fn log_tail_secrets(log_path: &Path, max_lines: usize, secrets: &[&str]) -> String {
     let Ok(text) = std::fs::read_to_string(log_path) else {
         return String::new();
     };
@@ -1112,7 +1808,7 @@ fn log_tail(log_path: &Path, max_lines: usize, creds: &ProxyCreds) -> String {
         .rev()
         .take(max_lines)
         .map(|l| {
-            let clean = redact_line(l, &[creds.password.as_str(), &creds.username]);
+            let clean = redact_line(l, secrets);
             clean.chars().take(220).collect::<String>()
         })
         .collect();
@@ -1203,7 +1899,7 @@ mod tests {
             username: "proxyuser".into(),
             password: zeroize::Zeroizing::new("supersecret".into()),
         };
-        let tail = log_tail(&path, 1, &creds);
+        let tail = log_tail_secrets(&path, 1, &[&creds.username, creds.password.as_str()]);
         assert!(tail.contains("ERROR failure"), "{tail}");
         assert!(!tail.contains("supersecret"), "{tail}");
         assert!(!tail.contains("proxyuser"), "{tail}");
@@ -1219,10 +1915,12 @@ mod tests {
         let helper = Helper::new(runtime.handle().clone());
         assert_eq!(helper.status().state, ConnectionState::Disconnected);
         let bad = HelperRequest::Connect {
-            hostnames: Vec::new(),
-            creds: ProxyCreds {
-                username: "u".into(),
-                password: zeroize::Zeroizing::new("p".into()),
+            plan: ConnectPlan::Windscribe {
+                hostnames: Vec::new(),
+                creds: ProxyCreds {
+                    username: "u".into(),
+                    password: zeroize::Zeroizing::new("p".into()),
+                },
             },
             allow_lan: true,
             kill_switch: true,

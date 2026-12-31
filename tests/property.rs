@@ -45,6 +45,7 @@ proptest! {
         let options = ConfigOptions {
             app_path: PathBuf::from(r"C:\Program Files\WindBro\WindBro.exe"),
             engine_path: PathBuf::from(r"C:\Program Files\WindBro\engine\sing-box.exe"),
+            aether_path: None,
             allow_lan: true,
             log_path: PathBuf::from(r"C:\ProgramData\WindBro\engine.log"),
             cache_path: PathBuf::from(r"C:\ProgramData\WindBro\cache.db"),

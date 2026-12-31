@@ -148,6 +148,7 @@ mod stub {
         pub const fn apply(
             _engine_path: &Path,
             _app_path: &Path,
+            _extra_paths: &[std::path::PathBuf],
             _tun_index: u32,
             _allow_lan: bool,
         ) -> Result<Option<Self>> {
@@ -209,14 +210,14 @@ mod stub {
         /// Sends one request with a timeout.
         pub fn request_with_timeout(
             &self,
-            _request: &crate::ipc::HelperRequest,
+            request: &crate::ipc::HelperRequest,
             _timeout: std::time::Duration,
         ) -> Result<crate::ipc::HelperResponse> {
-            self.request(_request)
+            self.request(request)
         }
 
         /// Hard-stops the helper process (stub no-op).
-        pub fn terminate_process(&self) {
+        pub const fn terminate_process(&self) {
             let _ = self;
         }
 

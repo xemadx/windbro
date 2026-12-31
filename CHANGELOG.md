@@ -1,5 +1,49 @@
 # Changelog
 
+## 2.0.0-beta.10 — complete dual-tab app: Aether (default) + Windscribe
+
+Windows port of Android beta.16, keeping the beta.9 UI/UX (Persian
+RTL, circular power button, logo only on app/tray icon):
+
+- **Two tabs, active tab connects, shared settings.** Aether is the
+  default tab and needs no account; the Windscribe tab keeps login
+  (captcha/2FA), flagged servers, ping and the pinned-host session.
+  Switching tabs or protocol while connected is blocked with a clear
+  notice; the live connection is never touched.
+- **All five Aether protocols** (no Tor/Psiphon): MASQUE HTTP/2
+  (default), MASQUE HTTP/3, WireGuard, gool, mim. Exactly the
+  selected protocol connects — no silent switching.
+- **Endpoint scanner** using the core's own `--scan` real
+  handshakes (turbo/balanced/thorough/verified/ironclad) with live
+  log and RTT results. **Auto-scan on connect** when no manual
+  endpoint is saved; a **manual endpoint always has priority** and
+  clearing it returns to automatic. Scanning while connected is
+  blocked so results measure the real network.
+- **Strong WireGuard + smart engine:** noize/fragment/opener
+  combinations, alternative ports (4500, 2408, 500, 1701, 4443,
+  8443) and scanned-endpoint rotation are tested and combined
+  automatically; the winning combo is saved and tried first next
+  time, with the full ladder as re-search.
+- **Combined Windscribe+Aether mode** (default on): MASQUE HTTP/2
+  through a local CONNECT bridge to the pinned Windscribe proxy,
+  then WARP — UDP for calls/games, WARP exit IP, automatic fallback
+  to TCP-only Windscribe with a clear label/log line.
+- `--tls-verify` is mandatory on every Aether invocation and ECH is
+  never enabled. Aether is the **unmodified official v2.5.0 binary**
+  run as a separate AGPL-3.0 process with pinned SHA-256 (zip and
+  exe); its license/notices ship in `engine/`, Tor/Psiphon helpers
+  do not ship, and the kill switch + sing-box `process_path` permit
+  exactly `aether.exe`.
+- Connected is only reported after a real probe: SOCKS5 TCP+TLS
+  WARP trace (`warp=on`) for Aether/combined, proxy CONNECT for
+  Windscribe. The watchdog probes the same path and reconnects
+  exactly what was connected (winning combo / pinned host).
+- CI: all five protocols probed end-to-end (WARP + real UDP DNS +
+  download speed), real TUN traffic through Aether (DNS hijack,
+  HTTPS, WARP exit, UDP DNS), fresh install, upgrade over the
+  published beta.9 setup, demo screenshots of every UI state, and a
+  prerelease with installer/portable/SHA256SUMS/screenshots.
+
 ## 2.0.0-beta.9 — DNS hijack order fix, real traffic test in CI
 
 - **DNS to a private router resolver is hijacked again.** beta.8

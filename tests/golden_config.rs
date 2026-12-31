@@ -16,6 +16,7 @@ fn config_matches_golden_fixture() {
     let options = ConfigOptions {
         app_path: PathBuf::from(r"C:\Program Files\WindBro\WindBro.exe"),
         engine_path: PathBuf::from(r"C:\Program Files\WindBro\engine\sing-box.exe"),
+        aether_path: None,
         allow_lan: true,
         log_path: PathBuf::from(r"C:\ProgramData\WindBro\engine.log"),
         cache_path: PathBuf::from(r"C:\ProgramData\WindBro\cache.db"),
@@ -27,5 +28,22 @@ fn config_matches_golden_fixture() {
     let actual = build_config(&host, &creds, &options).expect("config");
     let golden: serde_json::Value =
         serde_json::from_str(include_str!("golden_singbox_config.json")).expect("golden json");
+    assert_eq!(actual, golden);
+}
+
+#[test]
+fn aether_config_matches_golden_fixture() {
+    let options = ConfigOptions {
+        app_path: PathBuf::from(r"C:\Program Files\WindBro\WindBro.exe"),
+        engine_path: PathBuf::from(r"C:\Program Files\WindBro\engine\sing-box.exe"),
+        aether_path: Some(PathBuf::from(r"C:\Program Files\WindBro\engine\aether.exe")),
+        allow_lan: true,
+        log_path: PathBuf::from(r"C:\ProgramData\WindBro\engine.log"),
+        cache_path: PathBuf::from(r"C:\ProgramData\WindBro\cache.db"),
+    };
+    let actual = windbro::config::build_aether_config(1819, &options).expect("aether config");
+    let golden: serde_json::Value =
+        serde_json::from_str(include_str!("golden_aether_singbox_config.json"))
+            .expect("golden json");
     assert_eq!(actual, golden);
 }

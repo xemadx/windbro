@@ -13,7 +13,7 @@ SetCompressor /SOLID lzma
 !endif
 
 !define APP_NAME "Badban"
-!define APP_VERSION "2.0.0-beta.9"
+!define APP_VERSION "2.0.0-beta.10"
 !define APP_PUBLISHER "WindBro contributors"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\WindBro"
 
@@ -61,6 +61,8 @@ Section "Badban" SecMain
   Pop $0
   nsExec::ExecToLog 'taskkill /F /IM sing-box.exe'
   Pop $0
+  nsExec::ExecToLog 'taskkill /F /IM aether.exe'
+  Pop $0
   Sleep 500
   SetShellVarContext all
   SetOutPath "$INSTDIR"
@@ -73,8 +75,11 @@ Section "Badban" SecMain
   File "${STAGE_DIR}\engine\sing-box.exe"
   File "${STAGE_DIR}\engine\libcronet.dll"
   File "${STAGE_DIR}\engine\wintun.dll"
+  File "${STAGE_DIR}\engine\aether.exe"
   File "${STAGE_DIR}\engine\LICENSE-sing-box"
   File "${STAGE_DIR}\engine\LICENSE-wintun"
+  File "${STAGE_DIR}\engine\LICENSE-aether"
+  File "${STAGE_DIR}\engine\THIRD-PARTY-NOTICES-aether"
 
   ; Protected data directory for engine log/cache/run files. Only
   ; administrators and SYSTEM may write here, so a non-admin process cannot
@@ -111,6 +116,8 @@ Section "Uninstall"
   Pop $0
   nsExec::ExecToLog 'taskkill /F /IM sing-box.exe'
   Pop $0
+  nsExec::ExecToLog 'taskkill /F /IM aether.exe'
+  Pop $0
   Sleep 500
 
   Delete "$DESKTOP\Badban.lnk"
@@ -122,8 +129,11 @@ Section "Uninstall"
   Delete "$INSTDIR\engine\sing-box.exe"
   Delete "$INSTDIR\engine\libcronet.dll"
   Delete "$INSTDIR\engine\wintun.dll"
+  Delete "$INSTDIR\engine\aether.exe"
   Delete "$INSTDIR\engine\LICENSE-sing-box"
   Delete "$INSTDIR\engine\LICENSE-wintun"
+  Delete "$INSTDIR\engine\LICENSE-aether"
+  Delete "$INSTDIR\engine\THIRD-PARTY-NOTICES-aether"
   RMDir "$INSTDIR\engine"
   Delete "$INSTDIR\Badban.exe"
   Delete "$INSTDIR\badban.ico"

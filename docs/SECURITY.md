@@ -9,9 +9,16 @@
   an ACL-protected directory; the file is deleted once the engine starts.
 - Proxy hostnames must pass a suffix allowlist before credentials are sent.
 - Engine binaries are hash-verified in CI and again before every launch.
-- No local proxy inbound; no process-name bypass. Only the exact WindBro
-  and sing-box executable paths go direct.
-- `Connected` requires a successful probe through the proxy.
+- No local proxy inbound; no process-name bypass. Only the exact Badban,
+  sing-box and Aether executable paths go direct.
+- `Connected` requires a successful probe through the proxy (Windscribe)
+  or a SOCKS5 WARP trace with `warp=on` (Aether/combined).
+- Aether is the unmodified official v2.5.0 binary (AGPL-3.0), run as a
+  separate process with pinned SHA-256; `--tls-verify` is mandatory on
+  every invocation and ECH is never enabled. Tor/Psiphon helpers are
+  not bundled and those protocols are not offered. Its SOCKS5 binds
+  loopback only; the combined-mode CONNECT bridge also binds loopback
+  only and keeps Windscribe credentials in memory, never logged.
 
 ## Limitations (stated plainly)
 

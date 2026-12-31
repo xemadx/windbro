@@ -595,6 +595,7 @@ impl KillSwitchGuard {
     pub fn apply(
         engine_path: &Path,
         app_path: &Path,
+        extra_paths: &[PathBuf],
         tun_index: u32,
         allow_lan: bool,
     ) -> Result<Option<Self>> {
@@ -626,7 +627,7 @@ impl KillSwitchGuard {
             )));
         }
         let guard = Self { engine };
-        guard.install_filters(engine_path, app_path, tun_index, allow_lan)?;
+        guard.install_filters(engine_path, app_path, extra_paths, tun_index, allow_lan)?;
         Ok(Some(guard))
     }
 
@@ -634,6 +635,7 @@ impl KillSwitchGuard {
         &self,
         engine_path: &Path,
         app_path: &Path,
+        extra_paths: &[PathBuf],
         tun_index: u32,
         allow_lan: bool,
     ) -> Result<()> {
@@ -644,7 +646,8 @@ impl KillSwitchGuard {
                 "kill switch transaction failed (WFP error {status})"
             )));
         }
-        let outcome = self.install_filters_inner(engine_path, app_path, tun_index, allow_lan);
+        let outcome =
+            self.install_filters_inner(engine_path, app_path, extra_paths, tun_index, allow_lan);
         // SAFETY: a transaction is active on this engine session.
         let status = unsafe {
             if outcome.is_ok() {
@@ -665,6 +668,7 @@ impl KillSwitchGuard {
         &self,
         engine_path: &Path,
         app_path: &Path,
+        extra_paths: &[PathBuf],
         tun_index: u32,
         allow_lan: bool,
     ) -> Result<()> {
@@ -687,6 +691,13 @@ impl KillSwitchGuard {
 
         let engine_app = AppId::from_path(engine_path)?;
         let ui_app = AppId::from_path(app_path)?;
+        // Extra tunnel engines (Aether) must reach the real network
+        // directly; without a permit the kill switch would block the
+        // very process that carries the tunnel.
+        let mut extra_apps: Vec<AppId> = Vec::new();
+        for path in extra_paths {
+            extra_apps.push(AppId::from_path(path)?);
+        }
 
         for (layer, is_v4) in [
             (FWPM_LAYER_ALE_AUTH_CONNECT_V4, true),
@@ -701,6 +712,17 @@ impl KillSwitchGuard {
                     FWP_ACTION_PERMIT,
                     &mut conditions,
                     &format!("WindBro permit {label}"),
+                )?;
+            }
+            for app in &extra_apps {
+                let mut conditions = [app_id_condition(app.0)];
+                add_filter(
+                    self.engine,
+                    layer,
+                    15,
+                    FWP_ACTION_PERMIT,
+                    &mut conditions,
+                    "WindBro permit aether",
                 )?;
             }
             // Traffic going into the TUN adapter must ALWAYS be allowed,

@@ -6,6 +6,7 @@
 
 #![allow(clippy::large_types_passed_by_value)]
 
+use crate::aether::{AetherProtocol, AetherScanMode, ScanResult};
 use crate::error::Error;
 use crate::flags::flag_svg;
 use crate::i18n::Language;
@@ -209,30 +210,75 @@ const fn demo_captcha() -> Option<Captcha> {
 
 #[cfg(feature = "demo")]
 fn demo_status(scene: Option<&str>) -> Option<HelperStatus> {
-    let label = Some("Netherlands — Amsterdam".to_owned());
+    let base = HelperStatus {
+        state: ConnectionState::Disconnected,
+        label: None,
+        kill_switch_active: false,
+        restarts: 0,
+        log: Vec::new(),
+        winner: None,
+        winner_protocol: None,
+        exit_kind: None,
+    };
     match scene {
         Some("main-connected") => Some(HelperStatus {
             state: ConnectionState::Connected {
                 public_ip: Some("198.44.142.207".into()),
             },
-            label,
-            kill_switch_active: false,
-            restarts: 0,
+            label: Some("Netherlands — Amsterdam".into()),
+            exit_kind: Some("warp".into()),
+            ..base
+        }),
+        Some("aether-connected") => Some(HelperStatus {
+            state: ConnectionState::Connected {
+                public_ip: Some("104.28.10.20".into()),
+            },
+            label: Some("Aether · MASQUE HTTP/2".into()),
+            exit_kind: Some("warp".into()),
+            ..base
         }),
         Some("reconnecting") => Some(HelperStatus {
             state: ConnectionState::Reconnecting,
-            label,
-            kill_switch_active: false,
+            label: Some("Netherlands — Amsterdam".into()),
             restarts: 1,
+            ..base
         }),
-        Some("main-disconnected" | "servers-ping" | "settings") => Some(HelperStatus {
-            state: ConnectionState::Disconnected,
-            label: None,
-            kill_switch_active: false,
-            restarts: 0,
-        }),
+        Some(
+            "main-disconnected" | "servers-ping" | "settings" | "aether" | "scanner" | "login"
+            | "captcha",
+        ) => Some(base),
         _ => None,
     }
+}
+
+#[cfg(feature = "demo")]
+fn demo_scan_results(scene: Option<&str>) -> Vec<ScanResult> {
+    if scene == Some("scanner") {
+        vec![
+            ScanResult {
+                endpoint: "162.159.192.1:443".into(),
+                rtt_ms: 42.0,
+                best: true,
+            },
+            ScanResult {
+                endpoint: "188.114.96.1:443".into(),
+                rtt_ms: 67.0,
+                best: false,
+            },
+            ScanResult {
+                endpoint: "162.159.193.1:443".into(),
+                rtt_ms: 91.0,
+                best: false,
+            },
+        ]
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(not(feature = "demo"))]
+fn demo_scan_results(_scene: Option<&str>) -> Vec<ScanResult> {
+    Vec::new()
 }
 
 #[cfg(not(feature = "demo"))]
@@ -325,6 +371,12 @@ fn power_visual(pending: Option<Pending>, state: &ConnectionState, connected: bo
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tab {
+    Aether,
+    Windscribe,
+}
+
 #[derive(Clone, Copy)]
 struct UiSignals {
     screen: Signal<Screen>,
@@ -366,6 +418,16 @@ struct UiSignals {
     quitting: Signal<bool>,
     tray_disconnect: Signal<u32>,
     tray_quit: Signal<bool>,
+    tab: Signal<Tab>,
+    protocol: Signal<AetherProtocol>,
+    scan_mode: Signal<AetherScanMode>,
+    wg_strong: Signal<bool>,
+    combined: Signal<bool>,
+    manual_endpoint: Signal<Option<String>>,
+    scan_results: Signal<Vec<ScanResult>>,
+    scanning: Signal<bool>,
+    scan_log: Signal<Vec<String>>,
+    helper_log_seen: Signal<Vec<String>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -530,6 +592,30 @@ fn friendly_raw(raw: &str, lang: Language) -> String {
         )
         .to_owned();
     }
+    if lower.contains("aether") && lower.contains("integrity") {
+        return t(
+            "فایل هسته Aether سالم نیست یا تغییر کرده؛ نسخهٔ بادبان را دوباره نصب کن.",
+            "Aether core integrity check failed — reinstall Badban.",
+        )
+        .to_owned();
+    }
+    if lower.contains("aether") && (lower.contains("not ready") || lower.contains("exited")) {
+        return format!(
+            "{} {}",
+            t(
+                "هسته Aether وصل نشد؛ پروتکل یا اندپوینت دیگری را امتحان کن. جزئیات:",
+                "Aether could not connect — try another protocol or endpoint. Detail:"
+            ),
+            clean_detail(raw)
+        );
+    }
+    if lower.contains("not warp") {
+        return t(
+            "خروجی Aether وارپ نبود؛ اتصال برای امنیت قطع شد. دوباره امتحان کن.",
+            "Aether exit was not WARP — disconnected for safety. Try again.",
+        )
+        .to_owned();
+    }
     if lower.contains("did not start") || lower.contains("timed out") || lower.contains("timeout") {
         return t(
             "سرور انتخابی پاسخ نداد؛ اتصال را دوباره امتحان کن یا سرور دیگری انتخاب کن.",
@@ -633,6 +719,108 @@ fn connect_action(service: Option<&Service>, lang: Language, mut s: UiSignals, s
     });
 }
 
+fn connect_aether_action(service: Option<&Service>, lang: Language, mut s: UiSignals) {
+    if (s.pending)() == Some(Pending::Disconnecting) || (s.scanning)() {
+        return;
+    }
+    let Some(service) = service.cloned() else {
+        return;
+    };
+    s.pending.set(Some(Pending::Connecting));
+    s.error.set(None);
+    s.notice.set(None);
+    s.flash.set(None);
+    let protocol = (s.protocol)();
+    s.log_lines.with_mut(|lines| {
+        lines.push(format!("connect requested: Aether {}", protocol.label()));
+    });
+    spawn(async move {
+        match service.connect_aether().await {
+            Ok(new_status) => {
+                if (s.pending)() == Some(Pending::Connecting) {
+                    s.status.set(Some(new_status));
+                }
+            }
+            Err(err) => {
+                if (s.pending)() == Some(Pending::Connecting) {
+                    let msg = describe_error(&err, lang);
+                    if !msg.is_empty() {
+                        s.error.set(Some(msg));
+                    }
+                    s.flash.set(Some(Flash::Off));
+                }
+            }
+        }
+        if (s.pending)() == Some(Pending::Connecting) {
+            s.pending.set(None);
+        }
+    });
+}
+
+fn scan_action(service: Option<&Service>, lang: Language, mut s: UiSignals) {
+    if (s.scanning)() {
+        return;
+    }
+    let state = (s.status)()
+        .as_ref()
+        .map_or(ConnectionState::Disconnected, |st| st.state.clone());
+    if state.is_connected() || state.is_busy() || (s.pending)().is_some() {
+        s.notice.set(Some(
+            lang.pick(
+                "اسکن هنگام اتصال زنده ممکن نیست؛ اول قطع کن، بعد اسکن کن تا نتیجه شبکه واقعی را نشان بدهد نه داخل تونل را.",
+                "Scanning while connected is blocked — disconnect first so results measure the real network.",
+            )
+            .to_owned(),
+        ));
+        return;
+    }
+    let Some(service) = service.cloned() else {
+        return;
+    };
+    let protocol = (s.protocol)();
+    let mode = (s.scan_mode)();
+    s.scanning.set(true);
+    s.scan_log.set(Vec::new());
+    s.error.set(None);
+    s.notice.set(Some(
+        lang.pick(
+            "در حال اسکن با هندشیک واقعی…",
+            "Scanning with real handshakes…",
+        )
+        .to_owned(),
+    ));
+    spawn(async move {
+        match service.scan_endpoints(protocol, mode).await {
+            Ok(results) => {
+                let count = results.len();
+                s.scan_results.set(results);
+                s.notice.set(Some(if count == 0 {
+                    lang.pick(
+                        "هیچ اندپوینتی جواب نداد؛ حالت اسکن قوی‌تر یا پروتکل دیگری را امتحان کن.",
+                        "No endpoint answered — try a stronger scan mode or another protocol.",
+                    )
+                    .to_owned()
+                } else {
+                    format!(
+                        "{} {count}",
+                        lang.pick(
+                            "اسکن تمام شد؛ اندپوینت پیدا شد:",
+                            "Scan done; endpoints found:"
+                        )
+                    )
+                }));
+            }
+            Err(err) => {
+                let msg = describe_error(&err, lang);
+                if !msg.is_empty() {
+                    s.error.set(Some(msg));
+                }
+            }
+        }
+        s.scanning.set(false);
+    });
+}
+
 fn power_click_action(service: Option<&Service>, lang: Language, mut s: UiSignals) {
     if (s.quitting)() {
         return;
@@ -648,6 +836,20 @@ fn power_click_action(service: Option<&Service>, lang: Language, mut s: UiSignal
     let should_stop = state.is_connected() || state.is_busy() || starting;
     if should_stop {
         disconnect_action(service, lang, s);
+        return;
+    }
+    if (s.tab)() == Tab::Aether {
+        connect_aether_action(service, lang, s);
+        return;
+    }
+    if (s.session)().is_none() {
+        s.notice.set(Some(
+            lang.pick(
+                "برای تب Windscribe اول وارد حساب شو؛ تب Aether بدون حساب کار می‌کند.",
+                "Sign in for the Windscribe tab — the Aether tab works without an account.",
+            )
+            .to_owned(),
+        ));
         return;
     }
 
@@ -713,6 +915,7 @@ fn finish_login(mut s: UiSignals, service: Service, info: SessionInfo, lang: Lan
     s.error.set(None);
     s.notice.set(None);
     s.busy.set(false);
+    s.tab.set(Tab::Windscribe);
     s.screen.set(Screen::Main);
     spawn(async move {
         load_servers_into(&service, lang, s).await;
@@ -944,6 +1147,18 @@ fn refresh_captcha_action(service: Option<&Service>, lang: Language, mut s: UiSi
     });
 }
 
+/// Lines in `latest` that were not already shown from `seen`
+/// (longest suffix/prefix overlap), so polling never duplicates.
+fn fresh_log_lines(seen: &[String], latest: &[String]) -> Vec<String> {
+    let max_overlap = seen.len().min(latest.len());
+    for overlap in (0..=max_overlap).rev() {
+        if seen[seen.len() - overlap..] == latest[..overlap] {
+            return latest[overlap..].to_vec();
+        }
+    }
+    latest.to_vec()
+}
+
 // ---------------------------------------------------------------------------
 // Root component
 // ---------------------------------------------------------------------------
@@ -955,10 +1170,12 @@ fn App() -> Element {
     let demo_name = demo.as_deref();
 
     let service = use_hook(|| if is_demo { None } else { Service::new().ok() });
-    let screen = use_signal(|| match demo_name {
-        Some("login" | "captcha") => Screen::Login,
-        Some(_) => Screen::Main,
-        None => Screen::Loading,
+    let screen = use_signal(|| {
+        if is_demo {
+            Screen::Main
+        } else {
+            Screen::Loading
+        }
     });
     let language = use_signal(|| {
         service.as_ref().map_or(Language::Fa, |s| {
@@ -980,7 +1197,13 @@ fn App() -> Element {
         error: use_signal(|| Option::<String>::None),
         notice: use_signal(|| is_demo.then(|| "حالت نمایشی — داده‌های ساختگی".to_owned())),
         busy: use_signal(|| false),
-        session: use_signal(|| if is_demo { demo_session() } else { None }),
+        session: use_signal(|| {
+            if is_demo && !matches!(demo_name, Some("login" | "captcha")) {
+                demo_session()
+            } else {
+                None
+            }
+        }),
         servers: use_signal(|| if is_demo { demo_servers() } else { Vec::new() }),
         loading_servers: use_signal(|| false),
         selected_id: use_signal(|| is_demo.then_some(1)),
@@ -1057,11 +1280,63 @@ fn App() -> Element {
                 Vec::new()
             }
         }),
-        show_log: use_signal(|| demo_name == Some("settings")),
-        show_settings: use_signal(|| demo_name == Some("settings")),
+        show_log: use_signal(|| matches!(demo_name, Some("settings" | "scanner"))),
+        show_settings: use_signal(|| matches!(demo_name, Some("settings" | "scanner"))),
         quitting: use_signal(|| false),
         tray_disconnect: use_signal(|| 0_u32),
         tray_quit: use_signal(|| false),
+        tab: use_signal(|| match demo_name {
+            Some("aether" | "aether-connected" | "scanner") => Tab::Aether,
+            Some(_) => Tab::Windscribe,
+            None => service.as_ref().map_or(Tab::Aether, |svc| {
+                if svc.settings().active_tab == "windscribe" {
+                    Tab::Windscribe
+                } else {
+                    Tab::Aether
+                }
+            }),
+        }),
+        protocol: use_signal(|| {
+            service.as_ref().map_or(AetherProtocol::MasqueH2, |svc| {
+                AetherProtocol::from_key(&svc.settings().aether_protocol)
+            })
+        }),
+        scan_mode: use_signal(|| {
+            service.as_ref().map_or(AetherScanMode::Turbo, |svc| {
+                AetherScanMode::from_key(&svc.settings().aether_scan_mode)
+            })
+        }),
+        wg_strong: use_signal(|| service.as_ref().is_none_or(|svc| svc.settings().wg_strong)),
+        combined: use_signal(|| {
+            service
+                .as_ref()
+                .is_none_or(|svc| svc.settings().windscribe_combined)
+        }),
+        manual_endpoint: use_signal(|| {
+            if demo_name == Some("scanner") {
+                Some("162.159.192.1:443".to_owned())
+            } else {
+                service.as_ref().and_then(|svc| {
+                    let settings = svc.settings();
+                    settings
+                        .manual_endpoint_for(AetherProtocol::from_key(&settings.aether_protocol))
+                })
+            }
+        }),
+        scan_results: use_signal(|| demo_scan_results(demo_name)),
+        scanning: use_signal(|| false),
+        scan_log: use_signal(|| {
+            if demo_name == Some("scanner") {
+                vec![
+                    "scan start protocol=masque_h2 mode=turbo".to_owned(),
+                    "candidate ok 162.159.192.1:443 rtt=42ms".to_owned(),
+                    "best gateway 162.159.192.1:443 rtt=42ms".to_owned(),
+                ]
+            } else {
+                Vec::new()
+            }
+        }),
+        helper_log_seen: use_signal(Vec::<String>::new),
     };
 
     let lang = (s.language)();
@@ -1140,14 +1415,14 @@ fn App() -> Element {
                 let Some(service) = service else {
                     s.error
                         .set(Some("Could not open Badban data directory.".to_owned()));
-                    s.screen.set(Screen::Login);
+                    s.screen.set(Screen::Main);
                     return;
                 };
+                // Aether tab is the default and needs no account;
+                // a stored Windscribe session loads in the background.
+                s.screen.set(Screen::Main);
                 if service.stored_session().is_some() {
-                    s.screen.set(Screen::Main);
                     load_servers_into(&service, lang, s).await;
-                } else {
-                    s.screen.set(Screen::Login);
                 }
             }
         });
@@ -1166,9 +1441,52 @@ fn App() -> Element {
                 loop {
                     tokio::time::sleep(Duration::from_millis(900)).await;
                     if let Some(service) = &service {
+                        for line in service.take_progress() {
+                            s.log_lines.with_mut(|lines| {
+                                lines.push(line.clone());
+                                if lines.len() > 120 {
+                                    let extra = lines.len() - 120;
+                                    lines.drain(..extra);
+                                }
+                            });
+                            if (s.scanning)() {
+                                s.scan_log.with_mut(|lines| {
+                                    lines.push(line);
+                                    if lines.len() > 80 {
+                                        let extra = lines.len() - 80;
+                                        lines.drain(..extra);
+                                    }
+                                });
+                            }
+                        }
                         let latest = service.status().await;
-                        if latest.is_some() {
-                            s.status.set(latest);
+                        if let Some(latest) = latest {
+                            // Merge helper progress lines (attempts,
+                            // winner) without duplicating the tail.
+                            let seen = (s.helper_log_seen)();
+                            let fresh = fresh_log_lines(&seen, &latest.log);
+                            if !fresh.is_empty() {
+                                s.log_lines.with_mut(|lines| {
+                                    lines.extend(fresh);
+                                    if lines.len() > 120 {
+                                        let extra = lines.len() - 120;
+                                        lines.drain(..extra);
+                                    }
+                                });
+                            }
+                            s.helper_log_seen.set(latest.log.clone());
+                            let was_connected = (s.status)()
+                                .as_ref()
+                                .is_some_and(|st| st.state.is_connected());
+                            let now_connected = latest.state.is_connected();
+                            s.status.set(Some(latest));
+                            if now_connected && !was_connected {
+                                s.flash.set(Some(Flash::On));
+                                spawn(async move {
+                                    tokio::time::sleep(Duration::from_millis(1200)).await;
+                                    s.flash.set(None);
+                                });
+                            }
                         }
                     }
                 }
@@ -1245,7 +1563,7 @@ fn App() -> Element {
                 div { class: "brand",
                     div { class: "brand-title", {t("بادبان", "Badban")} }
                     div { class: "brand-sub",
-                        {t("اتصال امن از مسیر پروکسی HTTPS", "Secure HTTPS proxy tunnel")}
+                        {t("Aether و Windscribe در یک اپ", "Aether + Windscribe in one app")}
                     }
                 }
                 div { class: "spacer" }
@@ -1296,8 +1614,7 @@ fn App() -> Element {
                         }
                     }
                 },
-                Screen::Login => login_view(s, lang, service),
-                Screen::Main => main_view(s, lang, service.as_ref()),
+                Screen::Login | Screen::Main => main_view(s, lang, service.as_ref()),
             }
             footer { class: "footer",
                 span { "Badban {crate::VERSION}" }
@@ -1677,6 +1994,269 @@ fn run_diagnostics(service: Option<&Service>, lang: Language, mut s: UiSignals) 
     }
 }
 
+fn protocol_desc(protocol: AetherProtocol, lang: Language) -> &'static str {
+    match protocol {
+        AetherProtocol::MasqueH2 => lang.pick(
+            "TCP روی پورت ۴۴۳؛ مطمئن‌ترین روی شبکه فیلترشده",
+            "TCP on port 443; most reliable on filtered networks",
+        ),
+        AetherProtocol::MasqueH3 => lang.pick(
+            "QUIC/UDP؛ سریع‌تر اگر UDP باز باشد",
+            "QUIC/UDP; faster when UDP passes",
+        ),
+        AetherProtocol::Wireguard => lang.pick(
+            "وایرگارد مستقیم روی UDP؛ سبک و سریع",
+            "Direct WireGuard over UDP; light and fast",
+        ),
+        AetherProtocol::Gool => lang.pick(
+            "وایرگارد داخل MASQUE؛ خروجی متفاوت از WARP معمولی",
+            "WireGuard inside MASQUE; different exit than plain WARP",
+        ),
+        AetherProtocol::Mim => lang.pick(
+            "MASQUE داخل MASQUE؛ دو لایه، خروجی متفاوت",
+            "MASQUE inside MASQUE; two layers, different exit",
+        ),
+    }
+}
+
+fn aether_tab_view(mut s: UiSignals, lang: Language, service: Option<Service>) -> Element {
+    let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
+    let state = (s.status)()
+        .as_ref()
+        .map_or(ConnectionState::Disconnected, |st| st.state.clone());
+    let locked = state.is_connected() || state.is_busy() || (s.pending)().is_some();
+    let manual = (s.manual_endpoint)();
+    rsx! {
+        div { class: "servers-card",
+            div { class: "section-row",
+                span { class: "section-title", {t("پروتکل اتصال", "Connection protocol")} }
+                span { class: "section-meta", {t("بدون نیاز به حساب · UDP فعال", "No account · UDP on")} }
+            }
+            div { class: "section-desc",
+                {t("پروتکلی که انتخاب می‌کنی دقیقاً همان وصل می‌شود؛ جابه‌جایی خاموش ندارد. پیش‌فرض MASQUE HTTP/2 است.",
+                   "The selected protocol is exactly the one that connects; no silent switching. Default is MASQUE HTTP/2.")}
+            }
+            div { class: "server-list",
+                for protocol in AetherProtocol::ALL {
+                    {
+                        let selected = (s.protocol)() == protocol;
+                        let service_row = service.clone();
+                        rsx! {
+                            div {
+                                key: "{protocol.key()}",
+                                class: if selected { "server selected" } else { "server" },
+                                onclick: move |_| {
+                                    if locked {
+                                        s.notice.set(Some(t(
+                                            "برای عوض‌کردن پروتکل اول قطع کن؛ اتصال زنده دست نمی‌خورد.",
+                                            "Disconnect before changing protocol; the live connection is untouched.",
+                                        ).to_owned()));
+                                        return;
+                                    }
+                                    s.protocol.set(protocol);
+                                    s.scan_results.set(Vec::new());
+                                    if let Some(svc) = &service_row {
+                                        let _ = svc.update_settings(|settings| {
+                                            settings.aether_protocol = protocol.key().into();
+                                        });
+                                        s.manual_endpoint.set(
+                                            svc.settings().manual_endpoint_for(protocol),
+                                        );
+                                    }
+                                },
+                                div { class: "proto-radio", if selected { "●" } else { "○" } }
+                                div { class: "server-main",
+                                    div { class: "server-name",
+                                        "{protocol.label()}"
+                                        if protocol == AetherProtocol::MasqueH2 {
+                                            span { class: "badge fast", {t("پیش‌فرض", "DEFAULT")} }
+                                        }
+                                    }
+                                    div { class: "server-meta proto-desc", {protocol_desc(protocol, lang)} }
+                                }
+                            }
+                        }
+                    }
+                }
+                div { class: "endpoint-card",
+                    div { class: "setting-text", {t("اندپوینت", "Endpoint")} }
+                    if let Some(endpoint) = manual {
+                        div { class: "setting-desc",
+                            {t("اندپوینت دستی ذخیره‌شده (اولویت دارد؛ اسکن خودکار انجام نمی‌شود):",
+                               "Saved manual endpoint (has priority; no auto-scan):")}
+                        }
+                        div { class: "endpoint-line", "{endpoint}" }
+                    } else {
+                        div { class: "setting-desc",
+                            {t("خودکار: هنگام اتصال خودش بهترین اندپوینت را با هندشیک واقعی اسکن و انتخاب می‌کند. مبهم‌سازی هوشمند (noize/fragment) هم خودکار تست و ترکیب می‌شود.",
+                               "Automatic: on connect it scans for the best endpoint with real handshakes. Smart obfuscation (noize/fragment) is tested and combined automatically.")}
+                        }
+                    }
+                    button {
+                        class: "tool-btn",
+                        onclick: move |_| s.show_settings.set(true),
+                        {t("اسکنر اندپوینت و تنظیمات", "Endpoint scanner & settings")}
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn scanner_section(mut s: UiSignals, lang: Language, service: Option<Service>) -> Element {
+    let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
+    let state = (s.status)()
+        .as_ref()
+        .map_or(ConnectionState::Disconnected, |st| st.state.clone());
+    let connected = state.is_connected() || state.is_busy() || (s.pending)().is_some();
+    let manual = (s.manual_endpoint)();
+    let results = (s.scan_results)();
+    let service_scan = service.clone();
+    let service_cancel = service.clone();
+    let service_clear = service.clone();
+    rsx! {
+        div { class: "settings-section",
+            div { class: "setting-text", {t("اسکنر اندپوینت", "Endpoint scanner")} }
+            div { class: "setting-desc",
+                {t("هسته Aether با هندشیک واقعی اندپوینت‌های پروتکل انتخابی را اسکن می‌کند. بهترین را انتخاب کن تا اتصال بعدی دقیقاً با همان IP باشد؛ پاک‌کردنش یعنی بازگشت به اسکن خودکار.",
+                   "The Aether core scans endpoints for the selected protocol with real handshakes. Pick one to pin it; clearing returns to auto-scan.")}
+            }
+            div { class: "scan-modes",
+                for mode in AetherScanMode::ALL {
+                    {
+                        let selected = (s.scan_mode)() == mode;
+                        let service_mode = service.clone();
+                        rsx! {
+                            button {
+                                key: "{mode.key()}",
+                                class: if selected { "mode-chip selected" } else { "mode-chip" },
+                                disabled: (s.scanning)(),
+                                onclick: move |_| {
+                                    s.scan_mode.set(mode);
+                                    if let Some(svc) = &service_mode {
+                                        let _ = svc.update_settings(|settings| {
+                                            settings.aether_scan_mode = mode.key().into();
+                                        });
+                                    }
+                                },
+                                "{mode.key()}"
+                            }
+                        }
+                    }
+                }
+            }
+            div { class: "setting-desc",
+                {t("turbo سریع‌ترین است؛ ironclad کندترین و مطمئن‌ترین (تونل واقعی باز می‌کند و درخواست واقعی می‌فرستد).",
+                   "turbo is fastest; ironclad is slowest and most certain (opens a real tunnel and sends a real request).")}
+            }
+            if connected {
+                div { class: "setting-desc warn",
+                    {t("اسکن هنگام اتصال زنده ممکن نیست؛ اول قطع کن.",
+                       "Scanning while connected is blocked — disconnect first.")}
+                }
+            }
+            div { class: "tool-row",
+                if (s.scanning)() {
+                    button {
+                        class: "tool-btn",
+                        onclick: move |_| {
+                            if let Some(svc) = &service_cancel {
+                                svc.cancel_scan();
+                            }
+                        },
+                        span { class: "mini-spinner" }
+                        {t("لغو اسکن", "Cancel scan")}
+                    }
+                } else {
+                    button {
+                        class: "tool-btn primary",
+                        disabled: connected,
+                        onclick: move |_| scan_action(service_scan.as_ref(), lang, s),
+                        {t("شروع اسکن", "Start scan")}
+                    }
+                }
+            }
+            if let Some(endpoint) = manual {
+                div { class: "endpoint-card",
+                    div { class: "setting-desc",
+                        {t("اندپوینت دستی ذخیره‌شده (اولویت دارد؛ اسکن خودکار انجام نمی‌شود):",
+                           "Saved manual endpoint (has priority; no auto-scan):")}
+                    }
+                    div { class: "endpoint-line", "{endpoint}" }
+                    button {
+                        class: "tool-btn",
+                        onclick: move |_| {
+                            s.manual_endpoint.set(None);
+                            if let Some(svc) = &service_clear {
+                                let _ = svc.clear_manual_endpoint();
+                            }
+                            s.notice.set(Some(t(
+                                "اندپوینت دستی پاک شد؛ از حالا اسکن خودکار انجام می‌شود.",
+                                "Manual endpoint cleared; auto-scan is back on.",
+                            ).to_owned()));
+                        },
+                        {t("پاک‌کردن اندپوینت", "Clear endpoint")}
+                    }
+                }
+            }
+            if !results.is_empty() {
+                div { class: "setting-text", {t("نتیجه‌ها (سریع‌ترین اول)", "Results (fastest first)")} }
+                for result in &results {
+                    {
+                        let endpoint = result.endpoint.clone();
+                        let rtt = result.rtt_ms;
+                        let service_use = service.clone();
+                        rsx! {
+                            div { key: "{endpoint}", class: "server",
+                                div { class: "server-main",
+                                    div { class: "server-name endpoint-name",
+                                        "{endpoint}"
+                                        if result.best {
+                                            span { class: "badge fast", {t("بهترین", "BEST")} }
+                                        }
+                                    }
+                                    div { class: "server-meta", "{rtt:.0} ms" }
+                                }
+                                button {
+                                    class: "row-connect",
+                                    onclick: move |_| {
+                                        let protocol = (s.protocol)();
+                                        if let Some(svc) = &service_use {
+                                            match svc.save_manual_endpoint(protocol, &endpoint, rtt) {
+                                                Ok(_) => {
+                                                    s.manual_endpoint.set(Some(endpoint.clone()));
+                                                    s.notice.set(Some(t(
+                                                        "اندپوینت دستی ذخیره شد و اولویت دارد.",
+                                                        "Manual endpoint saved and has priority.",
+                                                    ).to_owned()));
+                                                }
+                                                Err(err) => {
+                                                    s.error.set(Some(describe_error(&err, lang)));
+                                                }
+                                            }
+                                        } else {
+                                            s.manual_endpoint.set(Some(endpoint.clone()));
+                                        }
+                                    },
+                                    {t("استفاده از این", "Use this")}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !(s.scan_log)().is_empty() {
+                div { class: "setting-text", {t("لاگ زنده اسکن", "Live scan log")} }
+                div { class: "log",
+                    for line in (s.scan_log)() {
+                        div { "{line}" }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Element {
     let service = service.cloned();
     let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
@@ -1774,7 +2354,19 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
             ),
             _ => (
                 t("آماده اتصال", "Ready to connect").to_owned(),
-                selected_hint(&s, lang),
+                if (s.tab)() == Tab::Aether {
+                    format!(
+                        "Aether · {} · {}",
+                        (s.protocol)().label(),
+                        if (s.manual_endpoint)().is_some() {
+                            t("اندپوینت دستی", "manual endpoint")
+                        } else {
+                            t("اسکن خودکار بهترین اندپوینت", "auto-scan best endpoint")
+                        }
+                    )
+                } else {
+                    selected_hint(&s, lang)
+                },
                 t("قطع", "Offline").to_owned(),
             ),
         },
@@ -1788,22 +2380,48 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
         .as_ref()
         .is_some_and(|st| st.kill_switch_active);
 
-    let account_line = (s.session)().map_or_else(
-        || t("در حال بارگذاری حساب…", "Loading account…").to_owned(),
-        |info| {
-            let plan = if info.is_premium {
-                t("پریمیوم", "Premium")
-            } else {
-                t("رایگان", "Free")
-            };
-            let name = if info.username.is_empty() {
-                t("حساب Windscribe", "Windscribe account").to_owned()
-            } else {
-                info.username
-            };
-            format!("{name} · {plan}")
-        },
-    );
+    let account_line = if (s.tab)() == Tab::Aether {
+        format!("Aether · {}", t("بدون حساب", "no account"))
+    } else {
+        (s.session)().map_or_else(
+            || t("در حال بارگذاری حساب…", "Loading account…").to_owned(),
+            |info| {
+                let plan = if info.is_premium {
+                    t("پریمیوم", "Premium")
+                } else {
+                    t("رایگان", "Free")
+                };
+                let name = if info.username.is_empty() {
+                    t("حساب Windscribe", "Windscribe account").to_owned()
+                } else {
+                    info.username
+                };
+                format!("{name} · {plan}")
+            },
+        )
+    };
+
+    let exit_line = current_status.as_ref().and_then(|st| {
+        st.exit_kind.as_deref().map(|kind| match kind {
+            "warp" => t("خروجی: WARP · UDP فعال", "Exit: WARP · UDP on").to_owned(),
+            "windscribe_tcp_fallback" => t(
+                "حالت پشتیبان TCP-only (Aether وصل نشد) · UDP خاموش",
+                "TCP-only fallback (Aether failed) · UDP off",
+            )
+            .to_owned(),
+            _ => t("خروجی: Windscribe · فقط TCP", "Exit: Windscribe · TCP only").to_owned(),
+        })
+    });
+    let winner_line = current_status.as_ref().and_then(|st| {
+        st.winner.as_ref().map(|winner| {
+            format!(
+                "{} {} · {}",
+                t("ترکیب برنده:", "Winning combo:"),
+                winner.combo_label(),
+                winner.endpoint.as_deref().unwrap_or("-")
+            )
+        })
+    });
 
     let list = (s.servers)();
     let premium = (s.session)().is_some_and(|info| info.is_premium);
@@ -1996,7 +2614,9 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
                 s.secure_token.set(None);
                 s.login_step.set(LoginStep::Credentials);
                 s.busy.set(false);
-                s.screen.set(Screen::Login);
+                s.show_settings.set(false);
+                s.tab.set(Tab::Windscribe);
+                s.screen.set(Screen::Main);
             });
         }
     };
@@ -2031,6 +2651,14 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
                 if let Some(ip) = public_ip {
                     div { class: "ip-line", "{ip}" }
                 }
+                if connected {
+                    if let Some(line) = exit_line {
+                        div { class: "exit-line", "{line}" }
+                    }
+                    if let Some(line) = winner_line {
+                        div { class: "winner-line", "{line}" }
+                    }
+                }
                 if connected && pending_is_none(&s) {
                     div { class: "speed-row",
                         span { class: "speed-pill", "↓ {format_rate((s.speed)().0)}" }
@@ -2045,6 +2673,74 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
             }
         }
 
+        div { class: "tab-bar",
+            button {
+                class: if (s.tab)() == Tab::Aether { "tab-btn selected" } else { "tab-btn" },
+                onclick: {
+                    let service = service.clone();
+                    move |_| {
+                        if (s.tab)() == Tab::Aether {
+                            return;
+                        }
+                        let state = (s.status)()
+                            .as_ref()
+                            .map_or(ConnectionState::Disconnected, |st| st.state.clone());
+                        if state.is_connected() || state.is_busy() || (s.pending)().is_some() {
+                            s.notice.set(Some(t(
+                                "برای عوض‌کردن تب اول قطع کن؛ تب فعال همان است که وصل می‌شود.",
+                                "Disconnect before switching tabs; the active tab is the one that connects.",
+                            ).to_owned()));
+                            return;
+                        }
+                        s.tab.set(Tab::Aether);
+                        s.error.set(None);
+                        if let Some(svc) = &service {
+                            let _ = svc.update_settings(|settings| {
+                                settings.active_tab = "aether".into();
+                            });
+                        }
+                    }
+                },
+                span { class: "tab-title", "Aether" }
+                span { class: "tab-sub", {t("مستقیم با WARP · بدون حساب", "Direct WARP · no account")} }
+            }
+            button {
+                class: if (s.tab)() == Tab::Windscribe { "tab-btn selected" } else { "tab-btn" },
+                onclick: {
+                    let service = service.clone();
+                    move |_| {
+                        if (s.tab)() == Tab::Windscribe {
+                            return;
+                        }
+                        let state = (s.status)()
+                            .as_ref()
+                            .map_or(ConnectionState::Disconnected, |st| st.state.clone());
+                        if state.is_connected() || state.is_busy() || (s.pending)().is_some() {
+                            s.notice.set(Some(t(
+                                "برای عوض‌کردن تب اول قطع کن؛ تب فعال همان است که وصل می‌شود.",
+                                "Disconnect before switching tabs; the active tab is the one that connects.",
+                            ).to_owned()));
+                            return;
+                        }
+                        s.tab.set(Tab::Windscribe);
+                        s.error.set(None);
+                        if let Some(svc) = &service {
+                            let _ = svc.update_settings(|settings| {
+                                settings.active_tab = "windscribe".into();
+                            });
+                        }
+                    }
+                },
+                span { class: "tab-title", "Windscribe" }
+                span { class: "tab-sub", {t("با حساب خودت", "With your account")} }
+            }
+        }
+
+        if (s.tab)() == Tab::Aether {
+            {aether_tab_view(s, lang, service.clone())}
+        } else if (s.session)().is_none() {
+            {login_view(s, lang, service.clone())}
+        } else {
         div { class: "servers-card",
             div { class: "section-row",
                 span { class: "section-title", {t("سرورها", "Servers")} }
@@ -2105,6 +2801,8 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
                     {server_row(server, s, lang, service.clone(), fastest_id, no_reply)}
                 }
             }
+        }
+
         }
 
         div { class: "bottom-wrap",
@@ -2168,6 +2866,63 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
                                 }
                             },
                         }
+                    }
+                    div { class: "setting-desc",
+                        {t("این تنظیمات بین هر دو تب مشترک است.",
+                           "These settings are shared between both tabs.")}
+                    }
+                    div { class: "setting-item",
+                        div {
+                            div { class: "setting-text", {t("ترکیب با Aether برای UDP (تب Windscribe)", "Combine with Aether for UDP (Windscribe tab)")} }
+                            div { class: "setting-desc",
+                                {t("روشن (پیش‌فرض): از Windscribe رد می‌شود و بعد با Aether از WARP بیرون می‌آید؛ UDP فعال و IP خروجی، IP وارپ است. اگر Aether خراب شود خودکار به TCP-only برمی‌گردد. خاموش: فقط Windscribe و فقط TCP.",
+                                   "On (default): Windscribe then Aether/WARP exit; UDP on, exit IP is WARP. Automatic TCP-only fallback. Off: Windscribe TCP only.")}
+                            }
+                        }
+                        input {
+                            r#type: "checkbox",
+                            checked: (s.combined)(),
+                            onchange: {
+                                let service = service.clone();
+                                move |evt: Event<FormData>| {
+                                    let value = evt.checked();
+                                    s.combined.set(value);
+                                    if let Some(service) = &service {
+                                        let _ = service.update_settings(|st| {
+                                            st.windscribe_combined = value;
+                                        });
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    div { class: "setting-item",
+                        div {
+                            div { class: "setting-text", {t("وایرگارد قوی", "Strong WireGuard")} }
+                            div { class: "setting-desc",
+                                {t("خودش ترکیب‌های مبهم‌سازی (gfw و aggressive)، اندپوینت‌های اسکن‌شده و پورت‌های جایگزین مثل ۴۵۰۰ را یکی‌یکی تست می‌کند تا وصل شود؛ ترکیب برنده ذخیره می‌شود. روی شبکه‌ای که UDP وایرگارد را کامل می‌بندد ممکن است باز هم وصل نشود؛ آن‌وقت MASQUE HTTP/2 مطمئن‌تر است.",
+                                   "Automatically tests obfuscation profiles (gfw/aggressive), scanned endpoints and alternative ports like 4500; the winning combo is saved. On networks that fully block WireGuard UDP it may still fail — MASQUE HTTP/2 is safer there.")}
+                            }
+                        }
+                        input {
+                            r#type: "checkbox",
+                            checked: (s.wg_strong)(),
+                            onchange: {
+                                let service = service.clone();
+                                move |evt: Event<FormData>| {
+                                    let value = evt.checked();
+                                    s.wg_strong.set(value);
+                                    if let Some(service) = &service {
+                                        let _ = service.update_settings(|st| st.wg_strong = value);
+                                    }
+                                }
+                            },
+                        }
+                    }
+                    {scanner_section(s, lang, service.clone())}
+                    div { class: "setting-desc",
+                        {t("Aether یک برنامه جدا و دست‌نخورده با لایسنس AGPL-3.0 است؛ سورس: github.com/CluvexStudio/Aether",
+                           "Aether is a separate unmodified AGPL-3.0 program; source: github.com/CluvexStudio/Aether")}
                     }
                     div { class: "settings-actions",
                         button { class: "link-btn", onclick: toggle_log,
