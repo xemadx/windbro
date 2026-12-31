@@ -1327,7 +1327,10 @@ fn App() -> Element {
         }),
         reverse_combined: use_signal(|| {
             if is_demo {
-                matches!(demo_name, Some("aether" | "aether-connected" | "aether-reverse"))
+                matches!(
+                    demo_name,
+                    Some("aether" | "aether-connected" | "aether-reverse")
+                )
             } else {
                 service
                     .as_ref()

@@ -708,9 +708,8 @@ impl Helper {
                         }
                     }
                 }
-                Err(last_error.unwrap_or_else(|| {
-                    Error::Engine("reverse chain could not connect".into())
-                }))
+                Err(last_error
+                    .unwrap_or_else(|| Error::Engine("reverse chain could not connect".into())))
             }
             Plan::Combined(hostnames) => {
                 let deadline = Instant::now() + CONNECT_BUDGET + Duration::from_secs(120);
@@ -1738,9 +1737,14 @@ impl Helper {
                     Probe::Proxy(pinned, creds) => {
                         helper.runtime.block_on(probe_public_ip(&pinned, &creds))
                     }
-                    Probe::Reverse(port, hostname, creds) => helper.runtime.block_on(
-                        socks_windscribe_probe(port, &hostname, &creds, crate::watchdog::PROBE_TIMEOUT),
-                    ),
+                    Probe::Reverse(port, hostname, creds) => {
+                        helper.runtime.block_on(socks_windscribe_probe(
+                            port,
+                            &hostname,
+                            &creds,
+                            crate::watchdog::PROBE_TIMEOUT,
+                        ))
+                    }
                     Probe::Socks(port) => helper
                         .runtime
                         .block_on(socks_warp_probe(port, crate::watchdog::PROBE_TIMEOUT))

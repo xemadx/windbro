@@ -62,13 +62,9 @@ fn reverse_config_matches_golden_fixture() {
         log_path: PathBuf::from(r"C:\ProgramData\WindBro\engine.log"),
         cache_path: PathBuf::from(r"C:\ProgramData\WindBro\cache.db"),
     };
-    let actual = windbro::config::build_reverse_config(
-        "ams-001.windscribe.com",
-        &creds,
-        1819,
-        &options,
-    )
-    .expect("reverse config");
+    let actual =
+        windbro::config::build_reverse_config("ams-001.windscribe.com", &creds, 1819, &options)
+            .expect("reverse config");
     // Chain order is the feature: proxy detours through Aether.
     assert_eq!(actual["outbounds"][0]["detour"], "aether");
     assert_eq!(actual["outbounds"][1]["tag"], "aether");
