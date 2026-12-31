@@ -433,7 +433,6 @@ struct UiSignals {
 #[derive(Clone, PartialEq)]
 enum Screen {
     Loading,
-    Login,
     Main,
 }
 
@@ -1614,7 +1613,7 @@ fn App() -> Element {
                         }
                     }
                 },
-                Screen::Login | Screen::Main => main_view(s, lang, service.as_ref()),
+                Screen::Main => main_view(s, lang, service.as_ref()),
             }
             footer { class: "footer",
                 span { "Badban {crate::VERSION}" }
@@ -1994,7 +1993,7 @@ fn run_diagnostics(service: Option<&Service>, lang: Language, mut s: UiSignals) 
     }
 }
 
-fn protocol_desc(protocol: AetherProtocol, lang: Language) -> &'static str {
+const fn protocol_desc(protocol: AetherProtocol, lang: Language) -> &'static str {
     match protocol {
         AetherProtocol::MasqueH2 => lang.pick(
             "TCP روی پورت ۴۴۳؛ مطمئن‌ترین روی شبکه فیلترشده",
@@ -2019,7 +2018,7 @@ fn protocol_desc(protocol: AetherProtocol, lang: Language) -> &'static str {
     }
 }
 
-fn aether_tab_view(mut s: UiSignals, lang: Language, service: Option<Service>) -> Element {
+fn aether_tab_view(mut s: UiSignals, lang: Language) -> Element {
     let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
     let state = (s.status)()
         .as_ref()
@@ -2103,7 +2102,7 @@ fn aether_tab_view(mut s: UiSignals, lang: Language, service: Option<Service>) -
     }
 }
 
-fn scanner_section(mut s: UiSignals, lang: Language, service: Option<Service>) -> Element {
+fn scanner_section(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Element {
     let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
     let state = (s.status)()
         .as_ref()
@@ -2111,9 +2110,9 @@ fn scanner_section(mut s: UiSignals, lang: Language, service: Option<Service>) -
     let connected = state.is_connected() || state.is_busy() || (s.pending)().is_some();
     let manual = (s.manual_endpoint)();
     let results = (s.scan_results)();
-    let service_scan = service.clone();
-    let service_cancel = service.clone();
-    let service_clear = service.clone();
+    let service_scan = service.cloned();
+    let service_cancel = service.cloned();
+    let service_clear = service.cloned();
     rsx! {
         div { class: "settings-section",
             div { class: "setting-text", {t("اسکنر اندپوینت", "Endpoint scanner")} }
@@ -2125,7 +2124,7 @@ fn scanner_section(mut s: UiSignals, lang: Language, service: Option<Service>) -
                 for mode in AetherScanMode::ALL {
                     {
                         let selected = (s.scan_mode)() == mode;
-                        let service_mode = service.clone();
+                        let service_mode = service.cloned();
                         rsx! {
                             button {
                                 key: "{mode.key()}",
@@ -2205,7 +2204,7 @@ fn scanner_section(mut s: UiSignals, lang: Language, service: Option<Service>) -
                     {
                         let endpoint = result.endpoint.clone();
                         let rtt = result.rtt_ms;
-                        let service_use = service.clone();
+                        let service_use = service.cloned();
                         rsx! {
                             div { key: "{endpoint}", class: "server",
                                 div { class: "server-main",
@@ -2706,9 +2705,7 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
             }
             button {
                 class: if (s.tab)() == Tab::Windscribe { "tab-btn selected" } else { "tab-btn" },
-                onclick: {
-                    let service = service.clone();
-                    move |_| {
+                onclick: move |_| {
                         if (s.tab)() == Tab::Windscribe {
                             return;
                         }
@@ -2729,7 +2726,6 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
                                 settings.active_tab = "windscribe".into();
                             });
                         }
-                    }
                 },
                 span { class: "tab-title", "Windscribe" }
                 span { class: "tab-sub", {t("با حساب خودت", "With your account")} }
@@ -2737,7 +2733,7 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
         }
 
         if (s.tab)() == Tab::Aether {
-            {aether_tab_view(s, lang, service.clone())}
+            {aether_tab_view(s, lang)}
         } else if (s.session)().is_none() {
             {login_view(s, lang, service.clone())}
         } else {
@@ -2922,7 +2918,7 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
                             },
                         }
                     }
-                    {scanner_section(s, lang, service.clone())}
+                    {scanner_section(s, lang, service.as_ref())}
                     div { class: "setting-desc",
                         {t("Aether یک برنامه جدا و دست‌نخورده با لایسنس AGPL-3.0 است؛ سورس: github.com/CluvexStudio/Aether",
                            "Aether is a separate unmodified AGPL-3.0 program; source: github.com/CluvexStudio/Aether")}
