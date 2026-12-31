@@ -477,17 +477,17 @@ async fn socks_udp_dns_probe_inner(socks_port: u16) -> Result<Duration> {
 /// endpoint). Returns megabits per second. Best-effort diagnostics:
 /// callers report the number, they do not gate connection on it.
 pub async fn socks_download_probe(socks_port: u16, timeout: Duration) -> Result<f64> {
-    // Retries: smaller payload, then plain HTTP. Slow/obfuscated
-    // carriers (gool) can drop the TLS speed connection early while
-    // still carrying real traffic fine.
+    // Retries with smaller payloads: slow/obfuscated carriers
+    // (gool) can drop a large TLS speed download early while still
+    // carrying real traffic fine.
     let attempt = async {
         if let Ok(mbps) = socks_download_probe_inner(socks_port, 3_000_000, true).await {
             return Ok(mbps);
         }
-        if let Ok(mbps) = socks_download_probe_inner(socks_port, 1_000_000, true).await {
+        if let Ok(mbps) = socks_download_probe_inner(socks_port, 500_000, true).await {
             return Ok(mbps);
         }
-        socks_download_probe_inner(socks_port, 1_000_000, false).await
+        socks_download_probe_inner(socks_port, 200_000, true).await
     };
     tokio::time::timeout(timeout, Box::pin(attempt))
         .await
@@ -577,7 +577,7 @@ async fn socks_download_probe_inner(socks_port: u16, bytes: u64, use_tls: bool) 
         }
     }
     let seconds = started.elapsed().as_secs_f64();
-    if total < 100_000 || seconds <= 0.0 {
+    if total < bytes / 2 || total < 50_000 || seconds <= 0.0 {
         return Err(Error::Engine(format!("speed probe got only {total} bytes")));
     }
     #[allow(clippy::cast_precision_loss)]
