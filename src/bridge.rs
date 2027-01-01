@@ -270,11 +270,11 @@ where
 }
 
 /// SOCKS5 probe through Aether (beta.13): IP-based first.
- ///
- /// CONNECT 1.1.1.1:443 (no in-tunnel DNS; Emad's beta.12 log
- /// showed Aether up with `warp on` while the domain probe hung),
- /// TLS SNI `www.cloudflare.com`, `GET /cdn-cgi/trace`; domain
- /// CONNECT as fallback. Each stage names itself in the error.
+///
+/// CONNECT 1.1.1.1:443 (no in-tunnel DNS; Emad's beta.12 log
+/// showed Aether up with `warp on` while the domain probe hung),
+/// TLS SNI `www.cloudflare.com`, `GET /cdn-cgi/trace`; domain
+/// CONNECT as fallback. Each stage names itself in the error.
 pub async fn socks_warp_probe(socks_port: u16, timeout: Duration) -> Result<WarpTrace> {
     let half = (timeout / 2).max(Duration::from_secs(2));
     match tokio::time::timeout(half, socks_warp_probe_inner(socks_port, true)).await {
