@@ -1229,8 +1229,9 @@ impl HelperClient {
     }
 }
 
-/// CI-only helper pipe client (`--helper-request`, demo feature):
-/// the pipe only accepts this exact executable as client, so the
+/// CI-only helper pipe client (`--helper-request`, demo feature).
+///
+/// The pipe only accepts this exact executable as client, so the
 /// hard-death reconnect test drives the helper through the app
 /// itself instead of weakening that check for a script.
 #[cfg(feature = "demo")]
