@@ -1,3 +1,20 @@
+## 2.0.0-beta.12 — reverse chain actually connects (Aether first)
+
+- Fix: Aether alone connected but «ترکیب با Windscribe» never did.
+  beta.11 fetched Windscribe credentials and pinged its hosts on
+  the raw network BEFORE Aether started, probed hosts one by one,
+  let sing-box resolve the proxy hostname with the local resolver
+  despite the detour, and restarted the whole Aether ladder when
+  the Windscribe leg failed.
+- Now Aether connects first and proves WARP; only then are
+  credentials fetched THROUGH Aether (direct only as fallback),
+  all hosts probed in parallel through it, and the winning host
+  resolved by DoH through it and pinned by IPv4 (TLS still
+  verifies the hostname). A Windscribe-leg failure names that leg
+  and never restarts Aether.
+- CI: fresh install, upgrade over published beta.11, reverse-chain
+  TUN traffic, screenshots.
+
 ## 2.0.0-beta.11 — reverse chain: Aether first, Windscribe on top
 
 - Aether tab: after signing in to Windscribe, a «ترکیب با Windscribe»

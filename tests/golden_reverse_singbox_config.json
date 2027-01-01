@@ -78,7 +78,7 @@
       "connect_timeout": "12s",
       "detour": "aether",
       "password": "secret",
-      "server": "ams-001.windscribe.com",
+      "server": "203.0.113.10",
       "server_port": 443,
       "tag": "proxy",
       "tcp_keep_alive": "30s",

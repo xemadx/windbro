@@ -62,9 +62,20 @@ fn reverse_config_matches_golden_fixture() {
         log_path: PathBuf::from(r"C:\ProgramData\WindBro\engine.log"),
         cache_path: PathBuf::from(r"C:\ProgramData\WindBro\cache.db"),
     };
-    let actual =
-        windbro::config::build_reverse_config("ams-001.windscribe.com", &creds, 1819, &options)
-            .expect("reverse config");
+    // beta.12: pinned IPv4 (resolved through Aether by DoH), TLS
+    // still verifies the hostname; never a hostname sing-box would
+    // resolve with the local resolver despite the detour.
+    let host = ResolvedHost {
+        hostname: "ams-001.windscribe.com".into(),
+        address: "203.0.113.10".parse().expect("ip"),
+    };
+    let actual = windbro::config::build_reverse_config(&host, &creds, 1819, &options)
+        .expect("reverse config");
+    assert_eq!(actual["outbounds"][0]["server"], "203.0.113.10");
+    assert_eq!(
+        actual["outbounds"][0]["tls"]["server_name"],
+        "ams-001.windscribe.com"
+    );
     // Chain order is the feature: proxy detours through Aether.
     assert_eq!(actual["outbounds"][0]["detour"], "aether");
     assert_eq!(actual["outbounds"][1]["tag"], "aether");

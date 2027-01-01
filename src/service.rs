@@ -491,24 +491,17 @@ impl Service {
             let hash = self
                 .stored_session()
                 .ok_or_else(|| Error::Validation("not signed in".into()))?;
+            // beta.12: NOTHING Windscribe-shaped touches the raw
+            // network before Aether is up. beta.11 fetched proxy
+            // credentials and pinged every host directly first, so
+            // a filtered API/DNS meant Aether itself never started
+            // and the reverse chain looked dead while Aether alone
+            // connected fine. The helper fetches credentials and
+            // probes hosts THROUGH Aether after leg 1 proves WARP.
             let hostnames = server.hostnames();
-            let ping_fut = {
-                let hostnames = hostnames.clone();
-                async move {
-                    tokio::time::timeout(
-                        Duration::from_millis(3500),
-                        crate::ping::ping_many(hostnames.clone()),
-                    )
-                    .await
-                    .unwrap_or_else(|_| vec![None; hostnames.len()])
-                }
-            };
-            let (creds, pings) = tokio::join!(self.api.get_credentials(&hash), ping_fut);
-            let creds = creds?;
             if self.core.connect_epoch.load(Ordering::SeqCst) != epoch {
                 return Ok(disconnected_status());
             }
-            let hostnames = crate::ping::order_hosts_by_ping(hostnames, &pings);
             let label = format!(
                 "Aether {} → Windscribe {} — {}",
                 protocol.label(),
@@ -522,7 +515,7 @@ impl Service {
                         attempts,
                         strong_wireguard: strong,
                         hostnames,
-                        creds,
+                        session_hash: hash,
                     },
                     label,
                     epoch,

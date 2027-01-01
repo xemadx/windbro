@@ -170,11 +170,14 @@ pub fn build_aether_config(socks_port: u16, options: &ConfigOptions) -> Result<V
 ///
 /// TUN -> Windscribe HTTPS proxy (detour) -> local Aether SOCKS5 ->
 /// WARP -> Windscribe proxy server -> internet. The proxy outbound
-/// dials through the Aether SOCKS5 by hostname, so the Windscribe
-/// server name is resolved inside the Aether tunnel and the final
-/// exit is Windscribe. UDP is rejected (TCP-only final leg).
+/// dials a pinned IPv4 (resolved through Aether by DoH, beta.12)
+/// through the Aether SOCKS5; TLS still verifies the hostname, so
+/// the local resolver can never hand the chain a poisoned address
+/// (sing-box resolves outbound hostnames with the local
+/// default_domain_resolver even when detoured). Final exit is
+/// Windscribe. UDP is rejected (TCP-only final leg).
 pub fn build_reverse_config(
-    hostname: &str,
+    host: &ResolvedHost,
     creds: &ProxyCreds,
     socks_port: u16,
     options: &ConfigOptions,
@@ -190,12 +193,17 @@ pub fn build_reverse_config(
             "reverse config requires the Aether executable path".into(),
         ));
     }
-    let hostname = validate_proxy_hostname(hostname)?;
+    let hostname = validate_proxy_hostname(&host.hostname)?;
+    if !host.address.is_ipv4() {
+        return Err(Error::Validation(format!(
+            "proxy host {hostname} did not resolve to IPv4"
+        )));
+    }
     let outbounds = vec![
         json!({
             "type": "http",
             "tag": "proxy",
-            "server": hostname,
+            "server": host.address.to_string(),
             "server_port": 443,
             "username": creds.username,
             "password": creds.password.as_str(),

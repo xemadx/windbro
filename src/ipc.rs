@@ -71,10 +71,12 @@ pub enum ConnectPlan {
         attempts: Vec<Attempt>,
         /// Strong WireGuard chain.
         strong_wireguard: bool,
-        /// Allowlisted proxy hostnames, best first.
+        /// Allowlisted proxy hostnames of the selected server.
         hostnames: Vec<String>,
-        /// Proxy credentials fetched by the UI from the API.
-        creds: ProxyCreds,
+        /// Session hash only (beta.12): the helper fetches proxy
+        /// credentials through Aether AFTER leg 1 is up, never on
+        /// the raw network before Aether starts.
+        session_hash: String,
     },
 }
 

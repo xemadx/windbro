@@ -519,6 +519,33 @@ impl WindscribeApi {
         .map(|_| ())
     }
 
+    /// Reverse chain (beta.12): credentials fetched THROUGH the
+    /// already-connected Aether SOCKS5 (remote DNS via socks5h), so
+    /// the raw filtered network is never needed before leg 1 is up.
+    pub async fn get_credentials_via_socks(
+        &self,
+        auth_hash: &str,
+        socks_port: u16,
+    ) -> Result<ProxyCreds> {
+        Self::install_crypto_provider();
+        let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{socks_port}"))
+            .map_err(|e| Error::Network(format!("could not build SOCKS proxy: {e}")))?;
+        let client = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .timeout(REQUEST_TIMEOUT)
+            .connect_timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .proxy(proxy)
+            .https_only(true)
+            .build()
+            .map_err(|e| Error::Network(format!("could not build HTTP client: {e}")))?;
+        let via = Self {
+            client,
+            base_override: None,
+        };
+        via.get_credentials(auth_hash).await
+    }
+
     /// Fetches HTTPS proxy credentials for this session.
     pub async fn get_credentials(&self, auth_hash: &str) -> Result<ProxyCreds> {
         let path = signed_path("ServerCredentials", now_seconds(), true);

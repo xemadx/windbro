@@ -584,6 +584,65 @@ async fn socks_download_probe_inner(socks_port: u16, bytes: u64, use_tls: bool) 
     Ok((total as f64 * 8.0) / seconds / 1_000_000.0)
 }
 
+/// Resolves a hostname to IPv4 by DoH THROUGH the Aether SOCKS5
+/// (beta.12): the answer comes from inside WARP, never from the
+/// local (possibly filtered/poisoned) resolver.
+pub async fn doh_resolve_ipv4(socks_port: u16, hostname: &str) -> Result<std::net::Ipv4Addr> {
+    let hostname = validate_proxy_hostname(hostname)?;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let connector = crate::ping::tls_connector()
+            .ok_or_else(|| Error::Engine("could not build DoH TLS connector".into()))?;
+        let stream = socks5_connect(socks_port, "cloudflare-dns.com", 443).await?;
+        let name = rustls::pki_types::ServerName::try_from("cloudflare-dns.com".to_owned())
+            .map_err(|_| Error::Validation("invalid DoH hostname".into()))?;
+        let mut tls = connector
+            .connect(name, stream)
+            .await
+            .map_err(|e| Error::Engine(format!("DoH TLS handshake failed: {e}")))?;
+        let request = format!(
+            "GET /dns-query?name={hostname}&type=A HTTP/1.1\r\n\
+             Host: cloudflare-dns.com\r\n\
+             Accept: application/dns-json\r\n\
+             User-Agent: Badban/2.0\r\nConnection: close\r\n\r\n"
+        );
+        tls.write_all(request.as_bytes())
+            .await
+            .map_err(|e| Error::io("DoH request write", e))?;
+        tls.flush()
+            .await
+            .map_err(|e| Error::io("DoH request flush", e))?;
+        let mut response = Vec::new();
+        tls.take(65536)
+            .read_to_end(&mut response)
+            .await
+            .map_err(|e| Error::io("DoH response read", e))?;
+        let text = String::from_utf8_lossy(&response);
+        let body = text
+            .split_once("\r\n\r\n")
+            .map_or_else(|| text.as_ref(), |(_, body)| body);
+        let value: serde_json::Value = serde_json::from_str(body)
+            .map_err(|_| Error::Engine("DoH response was not JSON".into()))?;
+        value
+            .get("Answer")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|answers| {
+                answers.iter().find_map(|answer| {
+                    if answer.get("type").and_then(serde_json::Value::as_u64) == Some(1) {
+                        answer
+                            .get("data")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|data| data.parse::<std::net::Ipv4Addr>().ok())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .ok_or_else(|| Error::Engine(format!("DoH returned no A record for {hostname}")))
+    })
+    .await
+    .map_err(|_| Error::Engine("DoH resolve through Aether timed out".into()))?
+}
+
 /// Reverse-chain probe through Aether then Windscribe.
 ///
 /// SOCKS5 (Aether) -> Windscribe HTTPS proxy (TLS + CONNECT with
