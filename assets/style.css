@@ -485,3 +485,15 @@ button:disabled { cursor: default !important; }
 .setting-desc.warn { color: #fbbf24; }
 .settings-sheet::-webkit-scrollbar { width: 5px; }
 .settings-sheet::-webkit-scrollbar-thumb { background: rgba(100, 116, 139, 0.4); border-radius: 99px; }
+
+/* beta.13 UI fixes (Emad): reverse card must not stretch —
+   .servers-card is flex:1, so the combine card ate half the
+   page and crushed the protocol list/scroll below it. */
+.reverse-card { flex: none; }
+/* Spinner is user-triggered connecting feedback; Windows
+   reduced-motion (animations off) froze it as a static arc.
+   Keep only the spinners turning, everything else still. */
+@media (prefers-reduced-motion: reduce) {
+  .spinner, .mini-spinner { animation: spin .8s linear infinite !important; }
+  .power-ring.busy::before { animation: spin .85s linear infinite !important; }
+}
