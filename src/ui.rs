@@ -3399,8 +3399,8 @@ fn server_row(
 #[cfg(test)]
 mod ui_tests {
     use super::{
-        LoginStep, Pending, PowerVisual, describe_error, friendly_raw, power_visual,
-        push_trail_pair,
+        LoginStep, Pending, PowerVisual, Tab, describe_error, friendly_raw, power_visual,
+        push_trail_pair, tab_locked,
     };
     use crate::error::Error;
     use crate::i18n::Language;
