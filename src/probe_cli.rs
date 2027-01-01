@@ -72,9 +72,7 @@ pub fn run(args: &[String]) -> Result<String> {
     println!("aether args: {}", core_args.join(" "));
     let mut command = crate::scanner::aether_command(&binary, &core_args, &work_dir);
     if protocol == AetherProtocol::Wireguard {
-        command
-            .env("AETHER_WG_STALE_SECS", "8")
-            .env("AETHER_WG_ENDPOINT_COOLDOWN_SECS", "30");
+        command.env("AETHER_WG_ENDPOINT_COOLDOWN_SECS", "30");
     }
     let mut child = command.spawn().map_err(|e| Error::io("start Aether", e))?;
     let mut pipes: Vec<Box<dyn std::io::Read + Send>> = Vec::new();

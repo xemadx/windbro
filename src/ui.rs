@@ -237,6 +237,13 @@ fn demo_status(scene: Option<&str>) -> Option<HelperStatus> {
             exit_kind: Some("warp".into()),
             ..base
         }),
+        Some("aether-failed") => Some(HelperStatus {
+            state: ConnectionState::Failed {
+                message: "Aether MASQUE HTTP/2 could not connect within 120s (attempt 4 failed: Aether not ready within 35s — [h2] data-plane validation timed out; edge accepts control but drops traffic)".into(),
+            },
+            label: Some("Aether · MASQUE HTTP/2".into()),
+            ..base
+        }),
         Some("reconnecting") => Some(HelperStatus {
             state: ConnectionState::Reconnecting,
             label: Some("Netherlands — Amsterdam".into()),
@@ -245,7 +252,7 @@ fn demo_status(scene: Option<&str>) -> Option<HelperStatus> {
         }),
         Some(
             "main-disconnected" | "servers-ping" | "settings" | "aether" | "scanner" | "login"
-            | "captcha",
+            | "captcha" | "quality",
         ) => Some(base),
         _ => None,
     }
@@ -259,16 +266,19 @@ fn demo_scan_results(scene: Option<&str>) -> Vec<ScanResult> {
                 endpoint: "162.159.192.1:443".into(),
                 rtt_ms: 42.0,
                 best: true,
+                sni: None,
             },
             ScanResult {
                 endpoint: "188.114.96.1:443".into(),
                 rtt_ms: 67.0,
                 best: false,
+                sni: Some("cdnjs.cloudflare.com".into()),
             },
             ScanResult {
                 endpoint: "162.159.193.1:443".into(),
                 rtt_ms: 91.0,
                 best: false,
+                sni: None,
             },
         ]
     } else {
@@ -279,6 +289,54 @@ fn demo_scan_results(scene: Option<&str>) -> Vec<ScanResult> {
 #[cfg(not(feature = "demo"))]
 fn demo_scan_results(_scene: Option<&str>) -> Vec<ScanResult> {
     Vec::new()
+}
+
+#[cfg(feature = "demo")]
+fn demo_quality_report(scene: Option<&str>) -> Option<crate::quality::QualityReport> {
+    if scene != Some("quality") {
+        return None;
+    }
+    let protocol = |key: &str, label: &str, answered: usize, rtt: Option<f64>| {
+        crate::quality::ProtocolQuality {
+            protocol: key.into(),
+            label: label.into(),
+            answered,
+            best_endpoint: rtt.map(|_| "162.159.192.1:443".into()),
+            best_rtt_ms: rtt,
+            best_sni: None,
+            error: if answered == 0 {
+                Some("no endpoint answered".into())
+            } else {
+                None
+            },
+        }
+    };
+    Some(crate::quality::QualityReport {
+        dns_ms: Some(38.0),
+        tcp_ping_ms: Some(92.0),
+        jitter_ms: Some(9.0),
+        tcp_loss_pct: 0.0,
+        udp_ping_ms: Some(88.0),
+        udp_loss_pct: 62.0,
+        open_ports: vec![443, 80, 8443],
+        protocols: vec![
+            protocol("masque_h2", "MASQUE HTTP/2", 6, Some(104.0)),
+            protocol("masque_h3", "MASQUE HTTP/3", 0, None),
+            protocol("wireguard", "WireGuard", 0, None),
+            protocol("gool", "gool", 4, Some(168.0)),
+            protocol("mim", "mim", 3, Some(191.0)),
+        ],
+        grade: "good".into(),
+        recommended_protocol: Some("masque_h2".into()),
+        recommended_endpoint: Some("162.159.192.1:443".into()),
+        recommended_rtt_ms: Some(104.0),
+        reason: "udp_blocked".into(),
+    })
+}
+
+#[cfg(not(feature = "demo"))]
+fn demo_quality_report(_scene: Option<&str>) -> Option<crate::quality::QualityReport> {
+    None
 }
 
 #[cfg(not(feature = "demo"))]
@@ -377,6 +435,13 @@ enum Tab {
     Windscribe,
 }
 
+/// beta.14 tab lock (Emad): while connected / connecting /
+/// reconnecting on one tab, the opposite tab is disabled and dimmed
+/// until disconnect. The active tab itself stays enabled.
+fn tab_locked(current: Tab, target: Tab, state: &ConnectionState, pending: bool) -> bool {
+    current != target && (state.is_connected() || state.is_busy() || pending)
+}
+
 #[derive(Clone, Copy)]
 struct UiSignals {
     screen: Signal<Screen>,
@@ -429,6 +494,9 @@ struct UiSignals {
     scanning: Signal<bool>,
     scan_log: Signal<Vec<String>>,
     helper_log_seen: Signal<Vec<String>>,
+    quality_running: Signal<bool>,
+    quality_report: Signal<Option<crate::quality::QualityReport>>,
+    quality_log: Signal<Vec<String>>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -599,12 +667,19 @@ fn friendly_raw(raw: &str, lang: Language) -> String {
         )
         .to_owned();
     }
-    if lower.contains("aether") && (lower.contains("not ready") || lower.contains("exited")) {
+    if lower.contains("aether")
+        && (lower.contains("not ready")
+            || lower.contains("exited")
+            || lower.contains("could not connect")
+            || lower.contains("budget"))
+    {
+        // beta.14: bounded wait, named problem, clear next step —
+        // never an endless spinner with no error.
         return format!(
             "{} {}",
             t(
-                "هسته Aether وصل نشد؛ پروتکل یا اندپوینت دیگری را امتحان کن. جزئیات:",
-                "Aether could not connect — try another protocol or endpoint. Detail:"
+                "ترنسپورت انتخابی در زمان محدود وصل نشد؛ شبکه‌ات احتمالاً این مسیر را می‌بندد یا کند می‌کند. پروتکل دیگری (gool یا MASQUE HTTP/3) یا اسکن اندپوینت را امتحان کن. جزئیات:",
+                "The selected transport did not connect within the time limit; your network may block or throttle this path. Try another protocol (gool or MASQUE HTTP/3) or an endpoint scan. Detail:"
             ),
             clean_detail(raw)
         );
@@ -1294,12 +1369,15 @@ fn App() -> Element {
             }
         }),
         show_log: use_signal(|| matches!(demo_name, Some("settings" | "scanner"))),
-        show_settings: use_signal(|| matches!(demo_name, Some("settings" | "scanner"))),
+        show_settings: use_signal(|| matches!(demo_name, Some("settings" | "scanner" | "quality"))),
         quitting: use_signal(|| false),
         tray_disconnect: use_signal(|| 0_u32),
         tray_quit: use_signal(|| false),
         tab: use_signal(|| match demo_name {
-            Some("aether" | "aether-connected" | "aether-reverse" | "scanner") => Tab::Aether,
+            Some(
+                "aether" | "aether-connected" | "aether-reverse" | "scanner" | "aether-failed"
+                | "quality",
+            ) => Tab::Aether,
             Some(_) => Tab::Windscribe,
             None => service.as_ref().map_or(Tab::Aether, |svc| {
                 if svc.settings().active_tab == "windscribe" {
@@ -1362,6 +1440,9 @@ fn App() -> Element {
             }
         }),
         helper_log_seen: use_signal(Vec::<String>::new),
+        quality_running: use_signal(|| false),
+        quality_report: use_signal(|| demo_quality_report(demo_name)),
+        quality_log: use_signal(Vec::<String>::new),
     };
 
     let lang = (s.language)();
@@ -1476,6 +1557,15 @@ fn App() -> Element {
                             });
                             if (s.scanning)() {
                                 s.scan_log.with_mut(|lines| {
+                                    lines.push(line.clone());
+                                    if lines.len() > 80 {
+                                        let extra = lines.len() - 80;
+                                        lines.drain(..extra);
+                                    }
+                                });
+                            }
+                            if (s.quality_running)() {
+                                s.quality_log.with_mut(|lines| {
                                     lines.push(line);
                                     if lines.len() > 80 {
                                         let extra = lines.len() - 80;
@@ -2314,6 +2404,176 @@ fn scanner_section(mut s: UiSignals, lang: Language, service: Option<&Service>) 
     }
 }
 
+/// Internet-quality analysis section (beta.14) in Settings.
+/// Blocked with a clear warning while a tunnel is live — it never
+/// disconnects the user; measurements must describe the real
+/// internet, not the inside of the tunnel.
+fn quality_section(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Element {
+    let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
+    let state = (s.status)()
+        .as_ref()
+        .map_or(ConnectionState::Disconnected, |st| st.state.clone());
+    let tunnel_live = state.is_connected() || state.is_busy() || (s.pending)().is_some();
+    let running = (s.quality_running)();
+    let report = (s.quality_report)();
+    let service_run = service.cloned();
+    let service_apply = service.cloned();
+    let fmt_ms = |value: Option<f64>| -> String {
+        value.map_or_else(|| "—".into(), |ms| format!("{ms:.0} ms"))
+    };
+    rsx! {
+        div { class: "settings-section",
+            div { class: "setting-text", {t("بررسی کیفیت اینترنت", "Internet quality check")} }
+            div { class: "setting-desc",
+                {t("DNS، پینگ/جیتر/پکت‌لاس TCP و UDP، پورت‌ها و هر پنج ترنسپورت (MASQUE HTTP/2 و HTTP/3، WireGuard، gool، mim) با اسکن واقعی بررسی می‌شود و بهترین اتصال برای اینترنت تو پیشنهاد می‌شود.",
+                   "Checks DNS, TCP/UDP ping, jitter and packet loss, common ports, and all five transports (MASQUE HTTP/2 and HTTP/3, WireGuard, gool, mim) with real scans, then recommends the best connection for your internet.")}
+            }
+            if tunnel_live {
+                div { class: "quality-warn",
+                    {t("الان متصلی؛ برای بررسی واقعی اینترنت اول قطع کن. این ابزار اتصال فعال را قطع نمی‌کند و وسط اتصال اجرا نمی‌شود تا نتیجه، اینترنت واقعی تو باشد نه داخل تونل.",
+                       "You are connected — disconnect first for a real measurement. This tool never drops your active connection and does not run inside the tunnel.")}
+                }
+            }
+            button {
+                class: "quality-btn",
+                disabled: running || tunnel_live || service.is_none(),
+                onclick: move |_| {
+                    if (s.quality_running)() {
+                        return;
+                    }
+                    let Some(service) = service_run.clone() else {
+                        return;
+                    };
+                    s.quality_running.set(true);
+                    s.quality_log.set(Vec::new());
+                    s.quality_report.set(None);
+                    spawn(async move {
+                        match service.analyze_quality().await {
+                            Ok(report) => s.quality_report.set(Some(report)),
+                            Err(err) => s.error.set(Some(describe_error(&err, lang))),
+                        }
+                        s.quality_running.set(false);
+                    });
+                },
+                if running {
+                    span { class: "mini-spinner" }
+                    {t("در حال بررسی… (ممکن است یکی دو دقیقه طول بکشد)", "Analyzing… (may take a minute or two)")}
+                } else {
+                    {t("بررسی کیفیت اینترنت", "Check internet quality")}
+                }
+            }
+            if running && !(s.quality_log)().is_empty() {
+                div { class: "log",
+                    for line in (s.quality_log)() {
+                        div { "{line}" }
+                    }
+                }
+            }
+            if let Some(report) = report {
+                div { class: "quality-grade",
+                    span { class: "quality-grade-label", {t("کیفیت اینترنت تو:", "Your internet quality:")} }
+                    span { class: "quality-grade-value",
+                        {match report.grade.as_str() {
+                            "excellent" => t("عالی", "Excellent"),
+                            "good" => t("خوب", "Good"),
+                            "fair" => t("متوسط", "Fair"),
+                            _ => t("ضعیف", "Poor"),
+                        }}
+                    }
+                }
+                div { class: "quality-grid",
+                    div { class: "quality-cell", span { "DNS" } strong { "{fmt_ms(report.dns_ms)}" } }
+                    div { class: "quality-cell", span { {t("پینگ TCP", "TCP ping")} } strong { "{fmt_ms(report.tcp_ping_ms)}" } }
+                    div { class: "quality-cell", span { {t("جیتر", "Jitter")} } strong { "{fmt_ms(report.jitter_ms)}" } }
+                    div { class: "quality-cell", span { {t("پکت‌لاس TCP", "TCP loss")} } strong { "{report.tcp_loss_pct:.0}%" } }
+                    div { class: "quality-cell", span { {t("پینگ UDP", "UDP ping")} } strong { "{fmt_ms(report.udp_ping_ms)}" } }
+                    div { class: "quality-cell", span { {t("پکت‌لاس UDP", "UDP loss")} } strong { "{report.udp_loss_pct:.0}%" } }
+                }
+                div { class: "setting-desc",
+                    {t("پورت‌های TCP باز:", "Open TCP ports:")}
+                    " "
+                    {if report.open_ports.is_empty() {
+                        t("هیچ‌کدام جواب نداد", "none answered").to_owned()
+                    } else {
+                        report.open_ports.iter().map(u16::to_string).collect::<Vec<_>>().join(", ")
+                    }}
+                }
+                div { class: "quality-protocols",
+                    for item in &report.protocols {
+                        div { class: "quality-proto",
+                            span { class: "quality-proto-name", "{item.label}" }
+                            if item.answered > 0 {
+                                span { class: "quality-proto-ok",
+                                    "{item.answered} "
+                                    {t("اندپوینت جواب داد · بهترین", "answered · best")}
+                                    " {fmt_ms(item.best_rtt_ms)}"
+                                }
+                            } else {
+                                span { class: "quality-proto-bad",
+                                    {t("جواب نداد روی اینترنت تو", "did not answer on your internet")}
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some(protocol_key), Some(endpoint)) = (&report.recommended_protocol, &report.recommended_endpoint) {
+                    div { class: "quality-recommend",
+                        div { class: "quality-recommend-title",
+                            {t("بهترین اتصال برای اینترنت تو:", "Best connection for your internet:")}
+                            " "
+                            {AetherProtocol::from_key(protocol_key).label()}
+                            " · {endpoint} · {fmt_ms(report.recommended_rtt_ms)}"
+                        }
+                        div { class: "setting-desc",
+                            {match report.reason.as_str() {
+                                "udp_blocked" => t("UDP روی اینترنت تو بسته یا خیلی خراب است؛ ترنسپورت TCP (MASQUE HTTP/2) پایدارتر است و IP خروجی ثابت می‌ماند.",
+                                                    "UDP is blocked or very lossy on your internet; a TCP transport (MASQUE HTTP/2) is more stable and keeps the exit IP fixed."),
+                                "udp_lossy" => t("UDP پکت‌لاس دارد؛ ترنسپورت TCP برای پایداری و ثابت‌ماندن IP بهتر است، حتی اگر کمی کندتر باشد.",
+                                                  "UDP has packet loss; a TCP transport is better for stability and a fixed IP, even if slightly slower."),
+                                "only_working" => t("فقط همین ترنسپورت روی اینترنت تو جواب داد.",
+                                                     "This is the only transport that answered on your internet."),
+                                _ => t("سریع‌ترین ترنسپورت جواب‌دهنده روی اینترنت توست.",
+                                        "It is the fastest answering transport on your internet."),
+                            }}
+                        }
+                        button {
+                            class: "quality-apply",
+                            onclick: {
+                                let protocol = AetherProtocol::from_key(protocol_key);
+                                let endpoint = endpoint.clone();
+                                let rtt = report.recommended_rtt_ms.unwrap_or(0.0);
+                                move |_| {
+                                    s.protocol.set(protocol);
+                                    s.manual_endpoint.set(Some(endpoint.clone()));
+                                    s.tab.set(Tab::Aether);
+                                    if let Some(service) = &service_apply {
+                                        let _ = service.update_settings(|settings| {
+                                            settings.aether_protocol = protocol.key().into();
+                                            settings.active_tab = "aether".into();
+                                        });
+                                        let _ = service.save_manual_endpoint(protocol, &endpoint, rtt);
+                                    }
+                                    s.notice.set(Some(t(
+                                        "پیشنهاد اعمال شد: پروتکل و بهترین اندپوینت ذخیره شد. حالا در تب Aether دکمه اتصال را بزن.",
+                                        "Applied: protocol and best endpoint saved. Press connect on the Aether tab.",
+                                    ).to_owned()));
+                                    s.show_settings.set(false);
+                                }
+                            },
+                            {t("اعمال پیشنهاد", "Apply recommendation")}
+                        }
+                    }
+                } else {
+                    div { class: "quality-warn",
+                        {t("هیچ ترنسپورتی روی اینترنت تو جواب نداد. قدم بعدی: اینترنت/وای‌فای را عوض کن، دوباره اسکن کن، یا اگر حساب Windscribe داری ترکیب با Windscribe را امتحان کن.",
+                           "No transport answered on your internet. Next: change network/Wi-Fi, scan again, or try Combine with Windscribe if you have an account.")}
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Element {
     let service = service.cloned();
     let t = move |fa: &'static str, en: &'static str| lang.pick(fa, en);
@@ -2732,12 +2992,31 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
                         {t("کیل‌سوییچ فعال است (فقط افت اتصال)", "Kill switch active (on tunnel drop)")}
                     }
                 }
+                if matches!(visual, PowerVisual::Connecting) {
+                    if let Some(line) = (s.log_lines)().last() {
+                        div { class: "connect-progress", "{line}" }
+                    }
+                }
+            }
+        }
+        if let ConnectionState::Failed { message } = &state {
+            div { class: "error-box",
+                div { class: "error-box-title",
+                    {t("اتصال برقرار نشد", "Connection failed")}
+                }
+                div { class: "error-box-reason", "{friendly_raw(message, lang)}" }
+                div { class: "error-box-next",
+                    {t("قدم بعدی: ۱) پروتکل دیگری را امتحان کن (مثلاً gool یا MASQUE HTTP/3) ۲) در تنظیمات «اسکنر اندپوینت» را بزن و بهترین اندپوینت را انتخاب کن ۳) اگر حساب Windscribe داری «ترکیب با Windscribe» را روشن کن. جزئیات کامل در لاگ و گزارش تشخیص هست.",
+                       "Next steps: 1) try another protocol (gool or MASQUE HTTP/3) 2) run the endpoint scanner in Settings and pick the best endpoint 3) if you have a Windscribe account, enable Combine with Windscribe. Full detail is in the log / diagnostics.")}
+                }
             }
         }
 
         div { class: "tab-bar",
             button {
-                class: if (s.tab)() == Tab::Aether { "tab-btn selected" } else { "tab-btn" },
+                class: if (s.tab)() == Tab::Aether { "tab-btn selected" } else if tab_locked((s.tab)(), Tab::Aether, &state, (s.pending)().is_some()) { "tab-btn tab-locked" } else { "tab-btn" },
+                disabled: tab_locked((s.tab)(), Tab::Aether, &state, (s.pending)().is_some()),
+                title: if tab_locked((s.tab)(), Tab::Aether, &state, (s.pending)().is_some()) { t("اول قطع کن؛ تا وقتی متصلی نمی‌شود وارد تب دیگر شد.", "Disconnect first — the other tab is locked while connected.") } else { "" },
                 onclick: {
                     let service = service.clone();
                     move |_| {
@@ -2767,7 +3046,9 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
                 span { class: "tab-sub", {t("مستقیم با WARP · بدون حساب", "Direct WARP · no account")} }
             }
             button {
-                class: if (s.tab)() == Tab::Windscribe { "tab-btn selected" } else { "tab-btn" },
+                class: if (s.tab)() == Tab::Windscribe { "tab-btn selected" } else if tab_locked((s.tab)(), Tab::Windscribe, &state, (s.pending)().is_some()) { "tab-btn tab-locked" } else { "tab-btn" },
+                disabled: tab_locked((s.tab)(), Tab::Windscribe, &state, (s.pending)().is_some()),
+                title: if tab_locked((s.tab)(), Tab::Windscribe, &state, (s.pending)().is_some()) { t("اول قطع کن؛ تا وقتی متصلی نمی‌شود وارد تب دیگر شد.", "Disconnect first — the other tab is locked while connected.") } else { "" },
                 onclick: move |_| {
                         if (s.tab)() == Tab::Windscribe {
                             return;
@@ -2981,6 +3262,7 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
                             },
                         }
                     }
+                    {quality_section(s, lang, service.as_ref())}
                     {scanner_section(s, lang, service.as_ref())}
                     div { class: "setting-desc",
                         {t("Aether یک برنامه جدا و دست‌نخورده با لایسنس AGPL-3.0 است؛ سورس: github.com/CluvexStudio/Aether",
@@ -3123,6 +3405,40 @@ mod ui_tests {
     use crate::error::Error;
     use crate::i18n::Language;
     use crate::state::ConnectionState;
+
+    #[test]
+    fn opposite_tab_locked_only_while_live() {
+        // beta.14: connected on Aether -> Windscribe locked, and
+        // vice versa; after disconnect both are free again.
+        let connected = ConnectionState::Connected { public_ip: None };
+        assert!(tab_locked(Tab::Aether, Tab::Windscribe, &connected, false));
+        assert!(tab_locked(Tab::Windscribe, Tab::Aether, &connected, false));
+        assert!(!tab_locked(Tab::Aether, Tab::Aether, &connected, false));
+        assert!(tab_locked(
+            Tab::Aether,
+            Tab::Windscribe,
+            &ConnectionState::Reconnecting,
+            false
+        ));
+        assert!(tab_locked(
+            Tab::Aether,
+            Tab::Windscribe,
+            &ConnectionState::Disconnected,
+            true
+        ));
+        assert!(!tab_locked(
+            Tab::Aether,
+            Tab::Windscribe,
+            &ConnectionState::Disconnected,
+            false
+        ));
+        assert!(!tab_locked(
+            Tab::Windscribe,
+            Tab::Aether,
+            &ConnectionState::Disconnected,
+            false
+        ));
+    }
 
     #[test]
     fn power_visual_states() {

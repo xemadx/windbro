@@ -1,7 +1,7 @@
 //! Application service layer between the UI and the API/helper.
 
 use crate::aether::{
-    AetherProtocol, AetherScanMode, Attempt, ScanResult, build_smart_attempts,
+    AetherProtocol, AetherScanMode, Attempt, ScanResult, build_smart_attempts_multi,
     build_wg_strong_attempts, order_attempts_with_winner, should_auto_scan,
 };
 use crate::api::WindscribeApi;
@@ -226,6 +226,105 @@ impl Service {
         })
     }
 
+    /// Full internet-quality analysis (beta.14): DNS, TCP ping /
+    /// jitter / loss, UDP DNS loss, common ports, and a real
+    /// handshake scan of every Aether transport, ending in one
+    /// actionable recommendation. Never touches a live tunnel —
+    /// the caller must block it while connected (the UI does, with
+    /// a clear warning), because measurements inside the tunnel
+    /// would describe the tunnel, not the user's internet.
+    pub async fn analyze_quality(&self) -> Result<crate::quality::QualityReport> {
+        use crate::quality as q;
+        self.push_progress("quality: measuring DNS…");
+        let dns = q::dns_samples(3).await;
+        let dns_ok: Vec<f64> = dns.iter().filter_map(|sample| *sample).collect();
+        self.push_progress("quality: measuring TCP ping/jitter/loss (1.1.1.1:443)…");
+        let tcp = q::tcp_samples("1.1.1.1", 443, 8).await;
+        let tcp_ok: Vec<f64> = tcp.iter().filter_map(|sample| *sample).collect();
+        self.push_progress("quality: measuring UDP (DNS to 1.1.1.1:53)…");
+        let udp = q::udp_dns_samples(8).await;
+        let udp_ok: Vec<f64> = udp.iter().filter_map(|sample| *sample).collect();
+        self.push_progress("quality: checking common TCP ports…");
+        let open_ports = q::open_tcp_ports(&[443, 80, 8443, 2053, 2083, 2096]).await;
+        let mut protocols = Vec::new();
+        for protocol in AetherProtocol::ALL {
+            self.push_progress(&format!(
+                "quality: scanning {} endpoints (real handshakes)…",
+                protocol.label()
+            ));
+            let outcome = self
+                .run_scan(protocol, AetherScanMode::Turbo, Duration::from_secs(40))
+                .await;
+            let item = match outcome {
+                Ok(results) => {
+                    let best = results.first();
+                    q::ProtocolQuality {
+                        protocol: protocol.key().into(),
+                        label: protocol.label().into(),
+                        answered: results.len(),
+                        best_endpoint: best.map(|result| result.endpoint.clone()),
+                        best_rtt_ms: best.map(|result| result.rtt_ms),
+                        best_sni: best.and_then(|result| result.sni.clone()),
+                        error: if results.is_empty() {
+                            Some("no endpoint answered".into())
+                        } else {
+                            None
+                        },
+                    }
+                }
+                Err(error) => q::ProtocolQuality {
+                    protocol: protocol.key().into(),
+                    label: protocol.label().into(),
+                    answered: 0,
+                    best_endpoint: None,
+                    best_rtt_ms: None,
+                    best_sni: None,
+                    error: Some(error.to_string()),
+                },
+            };
+            self.push_progress(&format!(
+                "quality: {} answered={} best_rtt={}",
+                protocol.label(),
+                item.answered,
+                item.best_rtt_ms
+                    .map_or_else(|| "-".into(), |rtt| format!("{rtt:.0}ms"))
+            ));
+            protocols.push(item);
+        }
+        let tcp_loss = q::loss_pct(tcp.len(), tcp_ok.len());
+        let udp_loss = q::loss_pct(udp.len(), udp_ok.len());
+        let (recommended_protocol, recommended_endpoint, recommended_rtt_ms, reason) =
+            match q::recommend(&protocols, udp_loss) {
+                Some((protocol, reason)) => {
+                    let item = protocols
+                        .iter()
+                        .find(|item| item.protocol == protocol.key());
+                    (
+                        Some(protocol.key().to_owned()),
+                        item.and_then(|item| item.best_endpoint.clone()),
+                        item.and_then(|item| item.best_rtt_ms),
+                        reason.to_owned(),
+                    )
+                }
+                None => (None, None, None, "none".to_owned()),
+            };
+        Ok(q::QualityReport {
+            dns_ms: q::median(&dns_ok),
+            tcp_ping_ms: q::median(&tcp_ok),
+            jitter_ms: q::jitter(&tcp_ok),
+            tcp_loss_pct: tcp_loss,
+            udp_ping_ms: q::median(&udp_ok),
+            udp_loss_pct: udp_loss,
+            open_ports,
+            grade: q::grade(q::median(&tcp_ok), tcp_loss, q::jitter(&tcp_ok)).to_owned(),
+            protocols,
+            recommended_protocol,
+            recommended_endpoint,
+            recommended_rtt_ms,
+            reason,
+        })
+    }
+
     /// Stored session hash, if any.
     #[must_use]
     pub fn stored_session(&self) -> Option<String> {
@@ -408,6 +507,7 @@ impl Service {
         let manual = settings.manual_endpoint_for(protocol);
 
         let mut scanned: Vec<String> = Vec::new();
+        let mut scanned_with_sni: Vec<(String, Option<String>)> = Vec::new();
         if should_auto_scan(manual.as_deref()) {
             self.push_progress(&format!(
                 "auto-scan: finding the best {} endpoint…",
@@ -425,6 +525,10 @@ impl Service {
                     scanned = results
                         .iter()
                         .map(|result| result.endpoint.clone())
+                        .collect();
+                    scanned_with_sni = results
+                        .iter()
+                        .map(|result| (result.endpoint.clone(), result.sni.clone()))
                         .collect();
                     if let Some(best) = results.first() {
                         self.push_progress(&format!(
@@ -467,8 +571,14 @@ impl Service {
             }
             endpoints.truncate(8);
             build_wg_strong_attempts(&endpoints)
+        } else if let Some(endpoint) = &manual {
+            // Manual endpoint is a pin: combos rotate, endpoint never.
+            build_smart_attempts_multi(protocol, &[(endpoint.clone(), None)])
         } else {
-            build_smart_attempts(protocol, current_endpoint.as_deref())
+            // beta.14: rotate the scanned endpoints (with their
+            // proven SNI) so one dead best gateway cannot sink the
+            // whole ladder (MASQUE HTTP/2 never-connecting bug).
+            build_smart_attempts_multi(protocol, &scanned_with_sni)
         };
         let winner_key = format!("win|{}", protocol.key());
         let winner = settings.smart_winner(&winner_key);

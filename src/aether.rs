@@ -195,6 +195,14 @@ pub struct ScanResult {
     pub rtt_ms: f64,
     /// The core marked this as its best pick.
     pub best: bool,
+    /// Server name (SNI) the scan handshake actually used, when the
+    /// core logged a non-default guise. Pinning the endpoint without
+    /// this name was a real beta.13 bug: the scan could succeed only
+    /// with an alternative SNI, then the forced-peer connect used the
+    /// default SNI and DPI reset it forever (MASQUE HTTP/2 never
+    /// connected, no error until the ladder ran out).
+    #[serde(default)]
+    pub sni: Option<String>,
 }
 
 /// One smart-obfuscation attempt.
@@ -217,6 +225,9 @@ pub struct Attempt {
     pub fragment_size: Option<String>,
     /// `--fragment-delay` range (ms).
     pub fragment_delay: Option<String>,
+    /// `--masque-sni` name the scan proved for this endpoint.
+    #[serde(default)]
+    pub sni: Option<String>,
 }
 
 impl Attempt {
@@ -250,6 +261,9 @@ impl Attempt {
         if let Some(opener) = &self.opener {
             parts.push(format!("opener={opener}"));
         }
+        if let Some(sni) = &self.sni {
+            parts.push(format!("sni={sni}"));
+        }
         parts.join("+")
     }
 
@@ -273,6 +287,7 @@ impl Attempt {
                 .fragment_delay
                 .as_deref()
                 .is_none_or(is_valid_fragment_range)
+            && self.sni.as_deref().is_none_or(is_valid_masque_sni)
     }
 }
 
@@ -280,6 +295,25 @@ impl Attempt {
 pub const NOIZE_PROFILES: [&str; 6] = ["off", "light", "firewall", "balanced", "gfw", "aggressive"];
 /// HTTP/3 opener packet kinds the core accepts.
 pub const OPENER_KINDS: [&str; 4] = ["auto", "stun", "quic-v2", "off"];
+/// MASQUE server names the core itself tries (its SNI pool).
+/// Only these may ever reach `--masque-sni`.
+pub const MASQUE_SNI_POOL: [&str; 8] = [
+    "www.cloudflare.com",
+    "cdnjs.cloudflare.com",
+    "imagedelivery.net",
+    "static.cloudflareinsights.com",
+    "developers.cloudflare.com",
+    "blog.cloudflare.com",
+    "speed.cloudflare.com",
+    "dash.cloudflare.com",
+];
+
+/// Whether a server name is one of the core's own SNI pool.
+#[must_use]
+pub fn is_valid_masque_sni(name: &str) -> bool {
+    MASQUE_SNI_POOL.contains(&name.trim())
+}
+
 /// Obfuscation profiles strong WireGuard is allowed to pass first.
 pub const WG_STRONG_NOIZE_PROFILES: [&str; 2] = ["gfw", "aggressive"];
 /// Common alternative WireGuard/WARP UDP ports tried on the saved
@@ -288,17 +322,23 @@ pub const WG_ALT_PORTS: [u16; 6] = [4500, 2408, 500, 1701, 4443, 8443];
 /// Hard cap on the strong-WireGuard chain length.
 pub const WG_STRONG_MAX_ATTEMPTS: usize = 10;
 /// Auto-scan budget on connect (turbo, bounded).
-pub const AUTO_SCAN_TIMEOUT: Duration = Duration::from_secs(75);
+pub const AUTO_SCAN_TIMEOUT: Duration = Duration::from_secs(50);
 
 /// Per-attempt deadline inside a smart-escalation chain.
 #[must_use]
 pub const fn smart_attempt_deadline(protocol: AetherProtocol, has_identity: bool) -> Duration {
     match protocol {
-        AetherProtocol::Gool | AetherProtocol::Mim => {
+        // beta.14: MASQUE HTTP/2 gets the same budget as gool/mim.
+        // 30s was shorter than the core's own startup deadline on a
+        // slow filtered network, so Badban killed attempts that were
+        // still validating and the ladder burned minutes with no
+        // error shown. The whole ladder is separately capped
+        // (helper establishment budget) so waiting is bounded.
+        AetherProtocol::MasqueH2 | AetherProtocol::Gool | AetherProtocol::Mim => {
             if has_identity {
-                Duration::from_secs(45)
+                Duration::from_secs(35)
             } else {
-                Duration::from_secs(60)
+                Duration::from_secs(50)
             }
         }
         _ => {
@@ -459,14 +499,27 @@ pub fn build_protocol_args(
         args.push("--opener".into());
         args.push(opener.to_owned());
     }
+    if let Some(sni) = attempt
+        .sni
+        .as_deref()
+        .filter(|sni| is_valid_masque_sni(sni))
+    {
+        args.push("--masque-sni".into());
+        args.push(sni.to_owned());
+    }
     args.extend([
         "--bind".into(),
         format!("127.0.0.1:{socks_port}"),
         "--config".into(),
         config_path.to_owned(),
-        "--quick-reconnect".into(),
+        // beta.14 stability: never let the core reselect a gateway
+        // from its last-connection ring. The endpoint Badban scanned
+        // (or the user pinned) is forced with the peer flag; with no
+        // endpoint the core scans fresh once and Badban captures and
+        // pins the gateway it actually used for the whole session.
+        "--no-quick-reconnect".into(),
         "--startup-secs".into(),
-        "45".into(),
+        "35".into(),
         "--log-level".into(),
         "info".into(),
     ]);
@@ -481,8 +534,13 @@ pub fn build_protocol_args(
 /// HTTPS to Windscribe and noize fragmentation broke the TLS
 /// handshake through a CONNECT relay in the prototype.
 #[must_use]
-pub fn build_combined_args(bridge_port: u16, socks_port: u16, config_path: &str) -> Vec<String> {
-    vec![
+pub fn build_combined_args(
+    bridge_port: u16,
+    socks_port: u16,
+    config_path: &str,
+    pinned_gateway: Option<&str>,
+) -> Vec<String> {
+    let mut args = vec![
         "--masque".into(),
         "--h2".into(),
         "--turbo".into(),
@@ -496,12 +554,19 @@ pub fn build_combined_args(bridge_port: u16, socks_port: u16, config_path: &str)
         config_path.to_owned(),
         "--noize".into(),
         "off".into(),
-        "--quick-reconnect".into(),
+        "--no-quick-reconnect".into(),
         "--startup-secs".into(),
-        "45".into(),
+        "35".into(),
         "--log-level".into(),
         "info".into(),
-    ]
+    ];
+    // On a Badban reconnect the gateway captured at first connect is
+    // forced, so the WARP leg (and the exit IP) cannot reselect.
+    if let Some(gateway) = pinned_gateway.filter(|gateway| is_valid_endpoint(gateway)) {
+        args.push("--peer".into());
+        args.push(gateway.to_owned());
+    }
+    args
 }
 
 /// Builds the core arguments for a scanner run.
@@ -665,6 +730,114 @@ pub fn build_smart_attempts(protocol: AetherProtocol, endpoint: Option<&str>) ->
     }
 }
 
+/// Smart ladder over several scanned endpoints (beta.14).
+///
+/// beta.13 used only the single best scanned endpoint for every
+/// combo: if that gateway accepted the scan handshake but dropped
+/// the real tunnel data plane, all six combos failed on the same
+/// dead endpoint and MASQUE HTTP/2 "never connected". Now the
+/// ladder rotates the scanned endpoints (each with the SNI its scan
+/// proved) between combo escalations, capped at 8 attempts. A
+/// manual endpoint never rotates: the caller passes exactly one.
+#[must_use]
+pub fn build_smart_attempts_multi(
+    protocol: AetherProtocol,
+    endpoints: &[(String, Option<String>)],
+) -> Vec<Attempt> {
+    if endpoints.is_empty() {
+        return build_smart_attempts(protocol, None);
+    }
+    if endpoints.len() == 1 {
+        let mut ladder = build_smart_attempts(protocol, Some(&endpoints[0].0));
+        for attempt in &mut ladder {
+            attempt.sni.clone_from(&endpoints[0].1);
+        }
+        return ladder;
+    }
+    let at = |index: usize, base: Attempt| -> Attempt {
+        let (endpoint, sni) = &endpoints[index % endpoints.len()];
+        Attempt {
+            endpoint: Some(endpoint.clone()),
+            sni: sni.clone(),
+            ..base
+        }
+    };
+    let plain = Attempt::default();
+    let gfw = Attempt::new(None, Some("gfw"));
+    let gfw_fragment = Attempt {
+        fragment: true,
+        ..Attempt::new(None, Some("gfw"))
+    };
+    let aggressive_fragment = Attempt {
+        fragment: true,
+        fragment_size: Some("4-8".into()),
+        fragment_delay: Some("5-15".into()),
+        ..Attempt::new(None, Some("aggressive"))
+    };
+    let mut ladder: Vec<Attempt> = Vec::new();
+    for attempt in [
+        at(0, plain.clone()),
+        at(1, plain.clone()),
+        at(0, gfw_fragment.clone()),
+        at(2, plain),
+        at(1, gfw_fragment),
+        at(0, aggressive_fragment),
+        at(2, gfw),
+        at(1, Attempt::new(None, Some("light"))),
+    ] {
+        if protocol == AetherProtocol::MasqueH3 && attempt.fragment {
+            // Fragmentation is an HTTP/2-carrier tool; HTTP/3 keeps
+            // its opener ladder instead.
+            continue;
+        }
+        if !ladder.contains(&attempt) {
+            ladder.push(attempt);
+        }
+    }
+    if protocol == AetherProtocol::MasqueH3 {
+        // Opener variants on the best two endpoints.
+        for (index, opener) in [(0_usize, "stun"), (1, "quic-v2"), (0, "auto")] {
+            let attempt = at(
+                index,
+                Attempt {
+                    opener: Some(opener.into()),
+                    ..Attempt::new(None, Some("gfw"))
+                },
+            );
+            if !ladder.contains(&attempt) && ladder.len() < 8 {
+                ladder.push(attempt);
+            }
+        }
+    }
+    ladder.truncate(8);
+    ladder
+}
+
+/// Parses the gateway the core actually used from its log.
+///
+/// (`using cloudflare edge <ip:port>`, `selected MASQUE gateway
+/// <ip:port>`, `selected WireGuard endpoint <ip:port>`). Badban
+/// pins this for the whole session so a reconnect can never
+/// reselect a different gateway (and exit IP).
+#[must_use]
+pub fn parse_gateway_line(line: &str) -> Option<String> {
+    for marker in [
+        "using cloudflare edge",
+        "selected MASQUE gateway",
+        "selected WireGuard endpoint",
+        "using forced peer",
+    ] {
+        if let Some(pos) = line.find(marker) {
+            let rest = line.get(pos + marker.len()..)?.trim_start();
+            let endpoint = rest.split_whitespace().next()?;
+            if is_valid_endpoint(endpoint) {
+                return Some(endpoint.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// Winner-first ordering.
 ///
 /// The combo that worked last time on this
@@ -715,6 +888,7 @@ pub fn encode_winner(attempt: &Attempt) -> String {
         attempt.opener.clone().unwrap_or_default(),
         attempt.fragment_size.clone().unwrap_or_default(),
         attempt.fragment_delay.clone().unwrap_or_default(),
+        attempt.sni.clone().unwrap_or_default(),
     ]
     .join("|")
 }
@@ -726,7 +900,8 @@ pub fn decode_winner(raw: &str) -> Option<Attempt> {
         return None;
     }
     let parts: Vec<&str> = raw.split('|').collect();
-    if parts.len() != 6 {
+    // 6 fields: beta.13 and older (no SNI). 7: beta.14 with SNI.
+    if parts.len() != 6 && parts.len() != 7 {
         return None;
     }
     let field = |index: usize| -> Option<String> {
@@ -740,6 +915,7 @@ pub fn decode_winner(raw: &str) -> Option<Attempt> {
         opener: field(3),
         fragment_size: field(4),
         fragment_delay: field(5),
+        sni: if parts.len() == 7 { field(6) } else { None },
     };
     attempt.is_valid().then_some(attempt)
 }
@@ -778,10 +954,20 @@ pub fn parse_scan_line(line: &str) -> Option<ScanResult> {
             "s" => value * 1_000.0,
             _ => return None,
         };
+        // `... with the server name cdnjs.cloudflare.com` — the SNI
+        // this handshake needed. It must be pinned with the
+        // endpoint or the forced-peer connect resets (beta.14).
+        let sni = line
+            .split("with the server name ")
+            .nth(1)
+            .and_then(|rest| rest.split_whitespace().next())
+            .filter(|name| is_valid_masque_sni(name))
+            .map(str::to_owned);
         return Some(ScanResult {
             endpoint: endpoint.to_owned(),
             rtt_ms,
             best: kind == "best gateway" || kind == "wg endpoint",
+            sni,
         });
     }
     let marker = "selected WireGuard endpoint";
@@ -793,6 +979,7 @@ pub fn parse_scan_line(line: &str) -> Option<ScanResult> {
                 endpoint: endpoint.to_owned(),
                 rtt_ms: 0.0,
                 best: true,
+                sni: None,
             });
         }
     }
@@ -822,10 +1009,15 @@ pub fn merge_scan_results(results: &[ScanResult]) -> Vec<ScanResult> {
         {
             if result.rtt_ms > 0.0 && (current.rtt_ms == 0.0 || result.rtt_ms < current.rtt_ms) {
                 let best = result.best || current.best;
+                let sni = result.sni.clone().or_else(|| current.sni.clone());
                 *current = result.clone();
                 current.best = best;
+                current.sni = sni;
             } else {
                 current.best = current.best || result.best;
+                if current.sni.is_none() {
+                    current.sni.clone_from(&result.sni);
+                }
             }
         } else {
             merged.push(result.clone());
@@ -919,7 +1111,14 @@ mod tests {
                     .any(|pair| pair[0] == protocol.peer_flag() && pair[1] == "162.159.192.1:443")
             );
         }
-        let combined = build_combined_args(18080, 1819, "aether.toml");
+        let combined = build_combined_args(18080, 1819, "aether.toml", Some("162.159.192.1:443"));
+        assert!(
+            combined
+                .windows(2)
+                .any(|pair| pair[0] == "--peer" && pair[1] == "162.159.192.1:443"),
+            "{combined:?}"
+        );
+        assert!(!combined.iter().any(|arg| arg == "--quick-reconnect"));
         assert!(combined.iter().any(|arg| arg == "--tls-verify"));
         assert!(
             combined
@@ -950,6 +1149,7 @@ mod tests {
             opener: Some("bogus".into()),
             fragment_size: Some("0-9999".into()),
             fragment_delay: Some("x".into()),
+            sni: Some("evil.example.com".into()),
         };
         assert!(!attempt.is_valid());
         let args = build_protocol_args(1819, "aether.toml", AetherProtocol::MasqueH2, &attempt);
@@ -1040,9 +1240,13 @@ mod tests {
             opener: None,
             fragment_size: Some("4-8".into()),
             fragment_delay: Some("5-15".into()),
+            sni: Some("cdnjs.cloudflare.com".into()),
             ..Attempt::new(Some("162.159.192.1:443".into()), Some("gfw"))
         };
         assert_eq!(decode_winner(&encode_winner(&attempt)), Some(attempt));
+        // beta.13 winner lines (6 fields, no SNI) still decode.
+        let old = decode_winner("162.159.192.1:443|gfw|1||4-8|5-15").expect("old winner");
+        assert_eq!(old.sni, None);
         assert_eq!(decode_winner(""), None);
         assert_eq!(decode_winner("evil:443|gfw|0|||"), None);
         assert_eq!(decode_winner("1.2.3.4:443|--ech|0|||"), None);
@@ -1075,16 +1279,19 @@ mod tests {
                 endpoint: "1.1.1.1:443".into(),
                 rtt_ms: 90.0,
                 best: false,
+                sni: None,
             },
             ScanResult {
                 endpoint: "2.2.2.2:443".into(),
                 rtt_ms: 30.0,
                 best: false,
+                sni: None,
             },
             ScanResult {
                 endpoint: "1.1.1.1:443".into(),
                 rtt_ms: 50.0,
                 best: true,
+                sni: Some("cdnjs.cloudflare.com".into()),
             },
         ]);
         assert_eq!(merged.len(), 2);
@@ -1103,6 +1310,95 @@ mod tests {
         assert!(should_auto_scan(None));
         assert!(should_auto_scan(Some("  ")));
         assert!(!should_auto_scan(Some("162.159.192.1:443")));
+    }
+
+    #[test]
+    fn scan_line_captures_proven_sni_and_args_pin_it() {
+        // beta.14 regression: scan succeeded only with an alternative
+        // SNI; the connect must pin that exact name or DPI resets it.
+        let parsed = parse_scan_line(
+            "candidate ok 162.159.192.1:443 rtt=42ms with the server name cdnjs.cloudflare.com",
+        )
+        .expect("candidate");
+        assert_eq!(parsed.sni.as_deref(), Some("cdnjs.cloudflare.com"));
+        let attempt = Attempt {
+            endpoint: Some(parsed.endpoint.clone()),
+            sni: parsed.sni,
+            ..Attempt::default()
+        };
+        assert!(attempt.is_valid());
+        let args = build_protocol_args(1819, "aether.toml", AetherProtocol::MasqueH2, &attempt);
+        assert!(
+            args.windows(2)
+                .any(|pair| pair[0] == "--masque-sni" && pair[1] == "cdnjs.cloudflare.com"),
+            "{args:?}"
+        );
+        assert!(args.iter().any(|arg| arg == "--no-quick-reconnect"));
+        assert!(!args.iter().any(|arg| arg == "--quick-reconnect"));
+        // Hostile SNI never reaches the core.
+        let hostile = Attempt {
+            sni: Some("evil.example.com".into()),
+            ..Attempt::default()
+        };
+        assert!(!hostile.is_valid());
+        let args = build_protocol_args(1819, "aether.toml", AetherProtocol::MasqueH2, &hostile);
+        assert!(!args.iter().any(|arg| arg.contains("evil")), "{args:?}");
+    }
+
+    #[test]
+    fn smart_ladder_rotates_scanned_endpoints() {
+        // beta.14: one dead best endpoint must not sink every combo.
+        let endpoints = vec![
+            ("162.159.192.1:443".to_owned(), None),
+            (
+                "188.114.96.1:443".to_owned(),
+                Some("cdnjs.cloudflare.com".to_owned()),
+            ),
+            ("162.159.193.1:443".to_owned(), None),
+        ];
+        let ladder = build_smart_attempts_multi(AetherProtocol::MasqueH2, &endpoints);
+        assert!(ladder.len() <= 8, "{ladder:?}");
+        let used: Vec<&str> = ladder
+            .iter()
+            .filter_map(|attempt| attempt.endpoint.as_deref())
+            .collect();
+        assert!(used.contains(&"162.159.192.1:443"));
+        assert!(used.contains(&"188.114.96.1:443"));
+        assert!(used.contains(&"162.159.193.1:443"));
+        // The second endpoint keeps its proven SNI on every attempt.
+        assert!(
+            ladder
+                .iter()
+                .filter(|attempt| attempt.endpoint.as_deref() == Some("188.114.96.1:443"))
+                .all(|attempt| attempt.sni.as_deref() == Some("cdnjs.cloudflare.com"))
+        );
+        // Manual single endpoint: no rotation away from the pin.
+        let manual = build_smart_attempts_multi(
+            AetherProtocol::MasqueH2,
+            &[("162.159.192.1:443".to_owned(), None)],
+        );
+        assert!(
+            manual
+                .iter()
+                .all(|attempt| attempt.endpoint.as_deref() == Some("162.159.192.1:443"))
+        );
+    }
+
+    #[test]
+    fn gateway_line_parsing_pins_session_gateway() {
+        assert_eq!(
+            parse_gateway_line("[+] using cloudflare edge 162.159.192.1:443").as_deref(),
+            Some("162.159.192.1:443")
+        );
+        assert_eq!(
+            parse_gateway_line("selected MASQUE gateway 188.114.96.1:443 (rtt 40ms)").as_deref(),
+            Some("188.114.96.1:443")
+        );
+        assert_eq!(
+            parse_gateway_line("using cloudflare edge evil.example.com:443"),
+            None
+        );
+        assert_eq!(parse_gateway_line("nothing here"), None);
     }
 
     #[test]

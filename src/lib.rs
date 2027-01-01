@@ -17,6 +17,7 @@ pub mod ipc;
 pub mod models;
 pub mod ping;
 pub mod platform;
+pub mod quality;
 pub mod redact;
 pub mod scanner;
 pub mod service;
@@ -130,8 +131,8 @@ pub fn self_test() -> error::Result<String> {
     }
     lines.push("aether invariants: ok".into());
 
-    // Watchdog invariants: bounded backoff, death only after repeated
-    // failures, manual disconnect disarms.
+    // Watchdog invariants: bounded backoff, probe failures never
+    // reconnect (beta.14 stability), manual disconnect disarms.
     if watchdog::reconnect_backoff(100) != watchdog::MAX_BACKOFF
         || watchdog::FAILURES_BEFORE_RECONNECT < 2
     {
@@ -140,6 +141,13 @@ pub fn self_test() -> error::Result<String> {
         ));
     }
     let mut wd = watchdog::Watchdog::new(None);
+    for _ in 0..20 {
+        if wd.on_probe_failure() == watchdog::ProbeOutcome::Dead {
+            return Err(error::Error::Validation(
+                "periodic probe would reconnect a live session".into(),
+            ));
+        }
+    }
     wd.disarm();
     if wd.register_reconnect_attempt().is_some() {
         return Err(error::Error::Validation(

@@ -13,7 +13,7 @@ SetCompressor /SOLID lzma
 !endif
 
 !define APP_NAME "Badban"
-!define APP_VERSION "2.0.0-beta.12"
+!define APP_VERSION "2.0.0-beta.14"
 !define APP_PUBLISHER "WindBro contributors"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\WindBro"
 

@@ -1,3 +1,43 @@
+## 2.0.0-beta.14 — stable IP, MASQUE HTTP/2 fix, tab lock, quality check
+
+- Stability first: no periodic mechanism reconnects or reselects a
+  live session. Watchdog probes are observation/logging only (a
+  blocked probe endpoint no longer kills a working tunnel after a
+  few minutes); reconnect happens only on hard death (engine /
+  bridge process or TUN adapter gone), always to the same pinned
+  host/chain/gateway. Combined mode no longer falls back to
+  TCP-only Windscribe mid-session (that changed the exit IP);
+  reverse-chain reconnect reuses the pinned Windscribe host+IP
+  without re-probing or re-resolving; Aether runs with
+  `--no-quick-reconnect` and the session gateway is captured from
+  the core log and forced on reconnect. Provider/core IP rotation
+  is logged by name with old -> new IP, never silently.
+- MASQUE HTTP/2 fix: the scan could succeed only with an
+  alternative SNI, then the forced-peer connect used the default
+  SNI and was reset forever. The proven SNI is now parsed from the
+  scan log and pinned with the endpoint (`--masque-sni`). The smart
+  ladder also rotates the scanned endpoints instead of burning all
+  combos on one dead best gateway. Connecting is bounded
+  (auto-scan 50s + ladder budget 120s) with live progress and a
+  Persian error box naming the problem and the next steps.
+- Tab lock: while connected/connecting on Aether, the Windscribe
+  tab is disabled and dimmed (and vice versa) until disconnect.
+- Internet quality check in Settings: DNS, TCP/UDP ping, jitter,
+  packet loss, common ports and a real handshake scan of all five
+  transports, with a grade, per-transport results and an applyable
+  recommendation (protocol + best endpoint). Blocked with a clear
+  warning while connected; it never drops the active connection.
+- Keepalive: h2 PING 15s with a 60s pong deadline (brief stalls no
+  longer tear the tunnel down), inner TCP keepalive 30s, sing-box
+  TCP keepalive 30s/15s unchanged. Timestamped complete logs name
+  every drop, probe failure, gateway/IP change and reconnect.
+- CI: multi-minute stability test through the real TUN with
+  periodic traffic, exit IP at start/middle/end, latency samples
+  and proof of zero reconnects; hard-death reconnect test to the
+  same pinned host; fresh install, upgrade over published
+  beta.13, screenshots (both tab-lock directions, error box,
+  quality panel).
+
 ## 2.0.0-beta.13 — WARP probe IP-first, survives Aether reconnect
 
 - Fix from Emad's beta.12 diagnostics: Aether connected with

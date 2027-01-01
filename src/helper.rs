@@ -15,9 +15,12 @@
 
 use crate::aether::{
     AETHER_EXE_SHA256, AetherProtocol, Attempt, build_combined_args, build_protocol_args,
-    combined_deadline, smart_attempt_deadline, wg_strong_attempt_deadline,
+    combined_deadline, parse_gateway_line, smart_attempt_deadline, wg_strong_attempt_deadline,
 };
-use crate::bridge::{ConnectBridge, doh_resolve_ipv4, socks_warp_probe, socks_windscribe_probe};
+use crate::bridge::{
+    ConnectBridge, doh_resolve_ipv4, socks_warp_probe, socks_windscribe_probe,
+    socks_windscribe_probe_pinned,
+};
 use crate::config::{
     ConfigOptions, ResolvedHost, build_aether_config, build_config, build_reverse_config,
 };
@@ -43,6 +46,10 @@ use std::time::{Duration, Instant};
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 /// Overall establishment budget across candidate Windscribe hosts.
 const CONNECT_BUDGET: Duration = Duration::from_secs(75);
+/// Overall Aether ladder budget (beta.14): connecting is bounded and
+/// ends with a named error + next steps, never an endless spinner.
+/// Auto-scan (50s max, service layer) runs before this.
+const AETHER_CONNECT_BUDGET: Duration = Duration::from_secs(120);
 /// Idle time in Disconnected/Failed with no requests before helper exits.
 const IDLE_EXIT_AFTER: Duration = Duration::from_secs(90);
 
@@ -65,8 +72,22 @@ pub fn helper_log(line: &str) {
         .append(true)
         .open(&path)
     {
-        let _ = writeln!(f, "{}", redact_line(line, &[]));
+        let _ = writeln!(f, "[{}] {}", log_timestamp(), redact_line(line, &[]));
     }
+}
+
+/// UTC clock for log lines (HH:MM:SS), so diagnostics show exactly
+/// when a drop / IP change / reconnect happened.
+fn log_timestamp() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    format!(
+        "{:02}:{:02}:{:02}",
+        (secs / 3600) % 24,
+        (secs / 60) % 60,
+        secs % 60
+    )
 }
 
 /// Directory containing the bundled engine, next to the executable.
@@ -341,6 +362,10 @@ struct Inner {
     winner: Option<Attempt>,
     winner_protocol: Option<AetherProtocol>,
     exit_kind: Option<String>,
+    /// Aether gateway captured from the core log at connect time.
+    /// Pinned for the whole session: reconnects force this exact
+    /// gateway, and a mid-session change is logged by name.
+    session_gateway: Option<String>,
 }
 
 /// Shared helper state.
@@ -375,6 +400,7 @@ impl Helper {
                 winner: None,
                 winner_protocol: None,
                 exit_kind: None,
+                session_gateway: None,
             })),
             runtime,
         }
@@ -421,12 +447,12 @@ impl Helper {
     /// Appends a redacted progress line for the UI log (and the
     /// diagnostics helper log). Bounded so status stays small.
     fn push_log(&self, line: &str) {
-        let clean: String = redact_line(line, &[]).chars().take(240).collect();
+        let clean: String = redact_line(line, &[]).chars().take(360).collect();
         helper_log(&clean);
         let mut inner = self.lock();
         inner.log.push(clean);
-        if inner.log.len() > 60 {
-            let extra = inner.log.len() - 60;
+        if inner.log.len() > 80 {
+            let extra = inner.log.len() - 80;
             inner.log.drain(..extra);
         }
     }
@@ -565,6 +591,7 @@ impl Helper {
             inner.winner = None;
             inner.winner_protocol = None;
             inner.exit_kind = None;
+            inner.session_gateway = None;
             let old_ks = inner.kill_switch.take();
             inner.kill_switch_generation = inner.generation;
             inner.target = Some(target);
@@ -646,10 +673,20 @@ impl Helper {
         match plan {
             Plan::Aether(protocol, attempts, strong) => {
                 let total = attempts.len();
+                let budget_deadline = Instant::now() + AETHER_CONNECT_BUDGET;
                 let mut last_error: Option<Error> = None;
                 for (index, attempt) in attempts.into_iter().enumerate() {
                     if !self.is_current(generation) {
                         return Err(Error::Cancelled);
+                    }
+                    if Instant::now() >= budget_deadline {
+                        self.push_log(&format!(
+                            "Aether {} connect budget ({}s) exhausted after {} attempt(s); stopping with an error instead of waiting forever",
+                            protocol.label(),
+                            AETHER_CONNECT_BUDGET.as_secs(),
+                            index
+                        ));
+                        break;
                     }
                     self.push_log(&format!(
                         "Aether {} attempt {}/{}: endpoint={} combo={}",
@@ -685,10 +722,18 @@ impl Helper {
             Plan::Windscribe(hostnames) => self.establish_windscribe(generation, &hostnames),
             Plan::Reverse(protocol, attempts, strong, hostnames) => {
                 let total = attempts.len();
+                let budget_deadline =
+                    Instant::now() + AETHER_CONNECT_BUDGET + Duration::from_secs(60);
                 let mut last_error: Option<Error> = None;
                 for (index, attempt) in attempts.into_iter().enumerate() {
                     if !self.is_current(generation) {
                         return Err(Error::Cancelled);
+                    }
+                    if Instant::now() >= budget_deadline {
+                        self.push_log(
+                            "reverse chain connect budget exhausted; stopping with an error instead of waiting forever",
+                        );
+                        break;
                     }
                     self.push_log(&format!(
                         "reverse chain: Aether {} attempt {}/{} first, then Windscribe",
@@ -723,7 +768,7 @@ impl Helper {
                     .unwrap_or_else(|| Error::Engine("reverse chain could not connect".into())))
             }
             Plan::Combined(hostnames) => {
-                let deadline = Instant::now() + CONNECT_BUDGET + Duration::from_secs(120);
+                let deadline = Instant::now() + AETHER_CONNECT_BUDGET + Duration::from_secs(30);
                 let mut last_error: Option<Error> = None;
                 for hostname in &hostnames {
                     if !self.is_current(generation) {
@@ -1036,10 +1081,12 @@ impl Helper {
         let work_dir = Self::aether_work_dir()?;
         let has_identity = crate::scanner::has_identity(&work_dir);
         let socks_port = crate::scanner::free_port()?;
+        let pinned_gateway = self.lock().session_gateway.clone();
         let args = build_combined_args(
             bridge_port,
             socks_port,
             &crate::scanner::config_path(&work_dir).to_string_lossy(),
+            pinned_gateway.as_deref(),
         );
         self.push_log(&format!(
             "combined Aether via {} (bridge 127.0.0.1:{bridge_port})",
@@ -1165,6 +1212,44 @@ impl Helper {
         }
         if !self.is_current(generation) {
             return Err(Error::Cancelled);
+        }
+        // beta.14 reconnect: reuse the session's pinned host + IP
+        // exactly. No parallel re-probe, no DNS re-resolution — both
+        // could land on a different Windscribe server and change the
+        // exit IP mid-session.
+        let session_pinned = {
+            let inner = self.lock();
+            inner
+                .target
+                .as_ref()
+                .and_then(|target| target.pinned.clone())
+                .filter(|pinned| hostnames.contains(&pinned.hostname))
+        };
+        if let Some(pinned) = session_pinned {
+            self.push_log(&format!(
+                "reverse chain reconnect: same pinned Windscribe {} ({}) on top of Aether",
+                pinned.hostname, pinned.address
+            ));
+            let public_ip = self
+                .runtime
+                .block_on(socks_windscribe_probe_pinned(
+                    socks_port,
+                    &pinned.hostname,
+                    pinned.address,
+                    &creds,
+                    Duration::from_secs(20),
+                ))
+                .map_err(|e| leg2(e.to_string()))?;
+            self.start_reverse_singbox(generation, &pinned, &creds, socks_port)
+                .map_err(|e| leg2(e.to_string()))?;
+            return self.finish_connected(
+                generation,
+                public_ip,
+                Some(pinned),
+                Some(attempt.clone()),
+                Some(protocol),
+                "windscribe_reverse",
+            );
         }
         // Probe every host in parallel through Aether; fastest wins.
         let started = Instant::now();
@@ -1372,11 +1457,11 @@ impl Helper {
         let _ = verify_engine(&dir)?;
         let mut command = crate::scanner::aether_command(&aether_exe, args, work_dir);
         if strong_wireguard {
-            // Declare a silent tunnel stale sooner and do not park a
-            // failed endpoint while Badban rotates endpoints itself.
-            command
-                .env("AETHER_WG_STALE_SECS", "8")
-                .env("AETHER_WG_ENDPOINT_COOLDOWN_SECS", "30");
+            // beta.14 stability: do NOT shorten the core's stale
+            // detection (beta.13 set 8s, which could declare a live
+            // tunnel stale and reselect mid-session). Only keep a
+            // failed endpoint parked briefly during establishment.
+            command.env("AETHER_WG_ENDPOINT_COOLDOWN_SECS", "30");
         }
         let mut child = command.spawn().map_err(|e| Error::io("start Aether", e))?;
         let last_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1406,11 +1491,39 @@ impl Helper {
                             guard.drain(..extra);
                         }
                     }
+                    if let Some(gateway) = parse_gateway_line(&clean) {
+                        let mut inner = helper.lock();
+                        match &inner.session_gateway {
+                            None => {
+                                inner.session_gateway = Some(gateway.clone());
+                                drop(inner);
+                                helper.push_log(&format!(
+                                    "session gateway pinned: {gateway} (reconnects force this exact gateway; exit IP stays put)"
+                                ));
+                            }
+                            Some(pinned) if *pinned != gateway => {
+                                let pinned = pinned.clone();
+                                drop(inner);
+                                // No teardown here: stability first.
+                                // The change is named in the log; the
+                                // next Badban reconnect forces the
+                                // pinned gateway again.
+                                helper.push_log(&format!(
+                                    "WARNING gateway changed mid-session by the core: {pinned} -> {gateway}; exit IP may have changed (provider/core rotation, not a Badban reselection)"
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
                     if clean.contains("WARN")
                         || clean.contains("ERROR")
                         || clean.contains("candidate ok")
                         || clean.contains("best gateway")
                         || clean.contains("selected")
+                        || clean.contains("using cloudflare edge")
+                        || clean.contains("tunnel closed")
+                        || clean.contains("tunnel ended")
+                        || clean.contains("keepalive")
                     {
                         helper.push_log(&format!("aether: {clean}"));
                     } else {
@@ -1497,7 +1610,7 @@ impl Helper {
             let remaining = deadline_at.saturating_duration_since(Instant::now());
             match self.runtime.block_on(socks_warp_probe(
                 socks_port,
-                Duration::from_secs(10).min(remaining.max(Duration::from_secs(1))),
+                Duration::from_secs(6).min(remaining.max(Duration::from_secs(1))),
             )) {
                 Ok(trace) if trace.warp_on => {
                     self.push_log(&format!(
@@ -1571,6 +1684,7 @@ impl Helper {
             self.stop_child_exact(generation);
             return Err(Error::Cancelled);
         }
+        let session_gateway = inner.session_gateway.clone();
         if let Some(target) = inner.target.as_mut() {
             if let Some(resolved) = pinned {
                 let hostname = resolved.hostname.clone();
@@ -1585,10 +1699,24 @@ impl Helper {
                 }
             }
             if let Some(attempt) = &winner {
-                target.winner = Some(attempt.clone());
+                let mut pinned_attempt = attempt.clone();
+                if pinned_attempt.endpoint.is_none() {
+                    if let Some(gateway) = &session_gateway {
+                        pinned_attempt.endpoint = Some(gateway.clone());
+                    }
+                }
+                target.winner = Some(pinned_attempt);
             }
         }
         if winner.is_some() {
+            let mut winner = winner;
+            if let Some(attempt) = &mut winner {
+                if attempt.endpoint.is_none() {
+                    if let Some(gateway) = &inner.session_gateway {
+                        attempt.endpoint = Some(gateway.clone());
+                    }
+                }
+            }
             inner.winner = winner;
             inner.winner_protocol = winner_protocol;
         }
@@ -1798,6 +1926,7 @@ impl Helper {
         Ok(())
     }
 
+    #[allow(unused_assignments)] // TUN miss counter is Windows-only
     fn spawn_supervisor(&self, generation: u64) {
         enum Probe {
             Proxy(ResolvedHost, ProxyCreds),
@@ -1812,6 +1941,9 @@ impl Helper {
             };
             let mut watchdog = Watchdog::new(initial_ip);
             let mut next_probe = Instant::now() + crate::watchdog::PROBE_INTERVAL;
+            let mut tun_missing_checks: u32 = 0;
+            #[cfg(not(windows))]
+            let _ = tun_missing_checks;
             loop {
                 std::thread::sleep(Duration::from_millis(250));
                 let (state, child_alive) = {
@@ -1834,7 +1966,11 @@ impl Helper {
                             .aether_child
                             .as_mut()
                             .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
-                    (inner.state.clone(), singbox_alive && aether_alive)
+                    let bridge_alive = inner.bridge.as_ref().is_none_or(ConnectBridge::is_alive);
+                    (
+                        inner.state.clone(),
+                        singbox_alive && aether_alive && bridge_alive,
+                    )
                 };
                 if matches!(
                     state,
@@ -1843,11 +1979,42 @@ impl Helper {
                     return;
                 }
                 if !child_alive {
+                    helper.push_log(
+                        "hard death detected: tunnel engine process stopped; reconnecting to the same pinned host/chain",
+                    );
                     if !helper.reconnect(generation, &mut watchdog, "the tunnel engine stopped") {
                         return;
                     }
+                    tun_missing_checks = 0;
                     next_probe = Instant::now() + crate::watchdog::PROBE_INTERVAL;
                     continue;
+                }
+                // Hard death: TUN adapter vanished while engines live.
+                // Three consecutive misses (~750ms) so a transient
+                // adapter enumeration hiccup never reconnects a
+                // working tunnel (stability first).
+                #[cfg(windows)]
+                if state.is_connected() {
+                    if crate::platform::tun_interface_index().is_none() {
+                        tun_missing_checks += 1;
+                        if tun_missing_checks >= 3 {
+                            helper.push_log(
+                                "hard death detected: TUN adapter disappeared; reconnecting to the same pinned host/chain",
+                            );
+                            if !helper.reconnect(
+                                generation,
+                                &mut watchdog,
+                                "the TUN adapter disappeared",
+                            ) {
+                                return;
+                            }
+                            tun_missing_checks = 0;
+                            next_probe = Instant::now() + crate::watchdog::PROBE_INTERVAL;
+                            continue;
+                        }
+                    } else {
+                        tun_missing_checks = 0;
+                    }
                 }
                 if !state.is_connected() || Instant::now() < next_probe {
                     continue;
@@ -1922,9 +2089,15 @@ impl Helper {
                 }
                 match result {
                     Ok(public_ip) => {
+                        let previous_ip = watchdog.public_ip().map(str::to_owned);
                         if watchdog.on_probe_success(public_ip.as_deref())
                             == (ProbeOutcome::Healthy { ip_changed: true })
                         {
+                            helper.push_log(&format!(
+                                "exit IP changed by the provider/core (not a Badban reselection): {} -> {}; connection kept, no reconnect",
+                                previous_ip.as_deref().unwrap_or("?"),
+                                public_ip.as_deref().unwrap_or("?")
+                            ));
                             let mut inner = helper.lock();
                             if inner.generation == generation && !inner.stopping {
                                 let state = inner.state.clone();
@@ -1934,21 +2107,19 @@ impl Helper {
                         }
                         next_probe = Instant::now() + watchdog.next_probe_delay();
                     }
-                    Err(_) => match watchdog.on_probe_failure() {
-                        ProbeOutcome::Dead => {
-                            if !helper.reconnect(
-                                generation,
-                                &mut watchdog,
-                                "the tunnel stopped answering",
-                            ) {
-                                return;
-                            }
-                            next_probe = Instant::now() + crate::watchdog::PROBE_INTERVAL;
-                        }
-                        _ => {
-                            next_probe = Instant::now() + watchdog.next_probe_delay();
-                        }
-                    },
+                    Err(error) => {
+                        // beta.14 stability rule: a failed periodic
+                        // probe NEVER reconnects/reselects. It is
+                        // logged with its reason; only hard engine /
+                        // TUN death reconnects (above).
+                        let outcome = watchdog.on_probe_failure();
+                        let failures = watchdog.consecutive_failures();
+                        helper.push_log(&format!(
+                            "watchdog probe failed ({failures} in a row, outcome {outcome:?}): {}; tunnel kept as-is, no reconnect",
+                            redact_line(&error.to_string(), &[])
+                        ));
+                        next_probe = Instant::now() + watchdog.next_probe_delay();
+                    }
                 }
             }
         });
@@ -1984,8 +2155,12 @@ impl Helper {
                 watchdog.disarm();
                 return false;
             }
+            self.push_log(&format!(
+                "reconnect attempt to the same pinned host/chain (reason: {reason})"
+            ));
             match self.relaunch_current(generation) {
                 Ok(()) => {
+                    self.push_log("reconnect succeeded on the same pinned host/chain");
                     let public_ip = match &self.lock().state {
                         ConnectionState::Connected { public_ip } => public_ip.clone(),
                         _ => None,
@@ -2072,23 +2247,13 @@ impl Helper {
                 self.launch_reverse(generation, protocol, &attempt, strong, &hostnames)
             }
             Relaunch::Combined(resolved) => {
-                let hostname = resolved.hostname.clone();
-                match self.launch_combined(generation, resolved.clone()) {
-                    Ok(()) => Ok(()),
-                    Err(error) if !error.is_fatal() && self.is_current(generation) => {
-                        self.push_log(&format!(
-                            "combined reconnect via {hostname} failed; falling back to TCP-only Windscribe"
-                        ));
-                        self.stop_child_exact(generation);
-                        self.launch_windscribe(generation, resolved).map(|()| {
-                            let mut inner = self.lock();
-                            if inner.generation == generation {
-                                inner.exit_kind = Some("windscribe_tcp_fallback".into());
-                            }
-                        })
-                    }
-                    Err(error) => Err(error),
-                }
+                // beta.14: NO fallback to TCP-only Windscribe on a
+                // mid-session reconnect — that silently changed the
+                // exit from WARP to Windscribe (different IP). The
+                // same combined chain is retried; TCP fallback only
+                // exists during initial establishment, before
+                // Connected is ever shown, and is labelled there.
+                self.launch_combined(generation, resolved)
             }
         }
     }

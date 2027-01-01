@@ -145,7 +145,7 @@ jobs:
           }
           $exe = Get-Item "$stage/Badban.exe"
           Write-Host "Badban.exe size: $($exe.Length) bytes"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Badban-2.0.0-beta.13-portable-x64.zip" -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Badban-2.0.0-beta.14-portable-x64.zip" -Force
 
       - name: Real tunnel traffic test (mock proxy, DNS + HTTP + HTTPS through TUN)
         run: |
@@ -262,14 +262,14 @@ jobs:
       - name: Build NSIS installer
         run: |
           makensis /VERSION
-          makensis /DSTAGE_DIR="$PWD\dist\Badban" /DOUT_FILE="$PWD\dist\Badban-2.0.0-beta.13-setup-x64.exe" installer\windbro.nsi
+          makensis /DSTAGE_DIR="$PWD\dist\Badban" /DOUT_FILE="$PWD\dist\Badban-2.0.0-beta.14-setup-x64.exe" installer\windbro.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 
       - name: Smoke test silent install and uninstall
         run: |
           $ErrorActionPreference = "Stop"
           $installDir = Join-Path $env:RUNNER_TEMP "BadbanSmoke"
-          $setup = Resolve-Path "dist/Badban-2.0.0-beta.13-setup-x64.exe"
+          $setup = Resolve-Path "dist/Badban-2.0.0-beta.14-setup-x64.exe"
           $proc = Start-Process $setup -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "installer exited $($proc.ExitCode)" }
           foreach ($file in @("Badban.exe", "engine\sing-box.exe", "engine\libcronet.dll", "engine\wintun.dll", "engine\aether.exe", "engine\LICENSE-aether", "uninstall.exe")) {
@@ -287,21 +287,21 @@ jobs:
           if (Test-Path (Join-Path $installDir "Badban.exe")) { throw "uninstall left Badban.exe behind" }
           Write-Host "smoke test ok"
 
-      - name: Upgrade smoke over published beta.12
+      - name: Upgrade smoke over published beta.13
         run: |
           $ErrorActionPreference = "Stop"
           $installDir = Join-Path $env:RUNNER_TEMP "BadbanUpgrade"
           $beta11 = Join-Path $env:RUNNER_TEMP "Badban-beta11-setup.exe"
-          Invoke-WebRequest "https://github.com/xemadx/windbro/releases/download/v2.0.0-beta.12/Badban-2.0.0-beta.12-setup-x64.exe" -OutFile $beta11
+          Invoke-WebRequest "https://github.com/xemadx/windbro/releases/download/v2.0.0-beta.13/Badban-2.0.0-beta.13-setup-x64.exe" -OutFile $beta11
           $hash = (Get-FileHash $beta11 -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($hash -ne "58242b683937f911ad1ac65d246a83e41934649f5481f757a8a392fd98aab13d") { throw "beta.12 setup hash mismatch: $hash" }
+          if ($hash -ne "0795b60fa94b5e1b5fe252f7c9da2b5c0d15064eab1031d19d645fc0968997fa") { throw "beta.13 setup hash mismatch: $hash" }
           $proc = Start-Process $beta11 -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "beta.12 installer exited $($proc.ExitCode)" }
-          if (-not (Test-Path (Join-Path $installDir "Badban.exe"))) { throw "beta.12 install missing Badban.exe" }
-          if (-not (Test-Path (Join-Path $installDir "engine\aether.exe"))) { throw "beta.12 install missing aether.exe" }
-          $setup = Resolve-Path "dist/Badban-2.0.0-beta.13-setup-x64.exe"
+          if ($proc.ExitCode -ne 0) { throw "beta.13 installer exited $($proc.ExitCode)" }
+          if (-not (Test-Path (Join-Path $installDir "Badban.exe"))) { throw "beta.13 install missing Badban.exe" }
+          if (-not (Test-Path (Join-Path $installDir "engine\aether.exe"))) { throw "beta.13 install missing aether.exe" }
+          $setup = Resolve-Path "dist/Badban-2.0.0-beta.14-setup-x64.exe"
           $proc = Start-Process $setup -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "beta.13 upgrade installer exited $($proc.ExitCode)" }
+          if ($proc.ExitCode -ne 0) { throw "beta.14 upgrade installer exited $($proc.ExitCode)" }
           foreach ($file in @("Badban.exe", "engine\sing-box.exe", "engine\aether.exe", "engine\LICENSE-aether", "uninstall.exe")) {
             if (-not (Test-Path (Join-Path $installDir $file))) { throw "upgraded file missing: $file" }
           }
@@ -309,7 +309,7 @@ jobs:
           $proc = Start-Process (Join-Path $installDir "Badban.exe") -ArgumentList "--version" -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err"
           Get-Content $outFile -ErrorAction SilentlyContinue
           if ($proc.ExitCode -ne 0) { throw "upgraded --version exited $($proc.ExitCode)" }
-          if ((Get-Content $outFile -Raw) -notmatch "2.0.0-beta.13") { throw "upgraded version is not beta.13" }
+          if ((Get-Content $outFile -Raw) -notmatch "2.0.0-beta.14") { throw "upgraded version is not beta.14" }
           $proc = Start-Process (Join-Path $installDir "Badban.exe") -ArgumentList "--self-test" -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err"
           Get-Content $outFile -ErrorAction SilentlyContinue
           Get-Content "$outFile.err" -ErrorAction SilentlyContinue
@@ -318,7 +318,7 @@ jobs:
           $proc = Start-Process $uninstaller -ArgumentList "/S", "_?=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "upgraded uninstaller exited $($proc.ExitCode)" }
           if (Test-Path (Join-Path $installDir "engine\aether.exe")) { throw "uninstall left aether.exe behind" }
-          Write-Host "upgrade beta.12 -> beta.13 smoke ok"
+          Write-Host "upgrade beta.13 -> beta.14 smoke ok"
 
       - name: GUI screenshot smoke (best effort)
         continue-on-error: true
@@ -364,7 +364,7 @@ jobs:
             [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
           }
           "@
-          $scenes = @("aether", "aether-connected", "aether-reverse", "scanner", "login", "captcha", "main-disconnected", "main-connected", "servers-ping", "settings", "reconnecting")
+          $scenes = @("aether", "aether-connected", "aether-reverse", "aether-failed", "quality", "scanner", "login", "captcha", "main-disconnected", "main-connected", "servers-ping", "settings", "reconnecting")
           foreach ($scene in $scenes) {
             $proc = Start-Process "dist/demo/Badban.exe" -ArgumentList "--demo", $scene -PassThru
             try {
@@ -477,7 +477,7 @@ jobs:
           [IO.File]::WriteAllText($tmp, ($cfg | ConvertTo-Json -Depth 20), [Text.UTF8Encoding]::new($false))
           $aetherDir = Join-Path $env:RUNNER_TEMP "badban-aether-smoke"
           New-Item -ItemType Directory -Force $aetherDir | Out-Null
-          $aether = Start-Process "$stage\engine\aether.exe" -ArgumentList "--masque","--h2","--scan","turbo","-4","--tls-verify","--bind","127.0.0.1:18199","--config","$aetherDir\aether.toml","--quick-reconnect","--startup-secs","45","--log-level","info" -WorkingDirectory $aetherDir -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP\aether-smoke-out.txt" -RedirectStandardError "$env:RUNNER_TEMP\aether-smoke-err.txt"
+          $aether = Start-Process "$stage\engine\aether.exe" -ArgumentList "--masque","--h2","--scan","turbo","-4","--tls-verify","--bind","127.0.0.1:18199","--config","$aetherDir\aether.toml","--no-quick-reconnect","--startup-secs","35","--log-level","info" -WorkingDirectory $aetherDir -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP\aether-smoke-out.txt" -RedirectStandardError "$env:RUNNER_TEMP\aether-smoke-err.txt"
           $proc = $null
           try {
             $trace = $null
@@ -571,7 +571,7 @@ jobs:
           $socks = Start-Process $pythonExe -ArgumentList "scripts/socks5_forwarder.py","18198" -PassThru
           $aetherDir = Join-Path $env:RUNNER_TEMP "badban-reverse-aether"
           New-Item -ItemType Directory -Force $aetherDir | Out-Null
-          $aether = Start-Process "$stage\engine\aether.exe" -ArgumentList "--masque","--h2","--scan","turbo","-4","--tls-verify","--bind","127.0.0.1:18197","--config","$aetherDir\aether.toml","--quick-reconnect","--startup-secs","45","--log-level","info" -WorkingDirectory $aetherDir -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP\reverse-aether-out.txt" -RedirectStandardError "$env:RUNNER_TEMP\reverse-aether-err.txt"
+          $aether = Start-Process "$stage\engine\aether.exe" -ArgumentList "--masque","--h2","--scan","turbo","-4","--tls-verify","--bind","127.0.0.1:18197","--config","$aetherDir\aether.toml","--no-quick-reconnect","--startup-secs","35","--log-level","info" -WorkingDirectory $aetherDir -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP\reverse-aether-out.txt" -RedirectStandardError "$env:RUNNER_TEMP\reverse-aether-err.txt"
           $proc = $null
           try {
             for ($i = 0; $i -lt 50 -and -not (Test-Path $mockReady); $i++) { Start-Sleep -Milliseconds 200 }
@@ -623,12 +623,186 @@ jobs:
             ipconfig /flushdns | Out-Null
           }
 
+
+      - name: Stability - MASQUE HTTP/2 TUN 4 minutes, fixed IP, zero reconnects
+        run: |
+          $ErrorActionPreference = "Stop"
+          # beta.14 stability proof (Emad: IP/connection must not
+          # change mid-work, no reconnect): real MASQUE HTTP/2 +
+          # sing-box TUN for ~4 minutes with periodic real traffic.
+          # Exit IP sampled at start/middle/end and every 20s, the
+          # Aether/sing-box PIDs must never change, the core must
+          # log exactly one gateway, and latency samples are
+          # recorded. Any reselection/reconnect fails the build.
+          $cfg = Get-Content tests/golden_aether_singbox_config.json -Raw | ConvertFrom-Json
+          $stage = Resolve-Path "dist/Badban"
+          $cfg.log.output = "$PWD\dist\stability-engine.log"
+          $cfg.experimental.cache_file.path = "$PWD\dist\stability-cache.db"
+          $procRule = $cfg.route.rules | Where-Object { $_.PSObject.Properties.Name -contains "process_path" } | Select-Object -First 1
+          $procRule.process_path = @("$stage\Badban.exe", "$stage\engine\sing-box.exe", "$stage\engine\aether.exe")
+          $cfg.inbounds[0].interface_name = "BadbanStability"
+          $cfg.outbounds[0].server_port = 18196
+          $tmp = "$env:RUNNER_TEMP\badban-stability-config.json"
+          [IO.File]::WriteAllText($tmp, ($cfg | ConvertTo-Json -Depth 20), [Text.UTF8Encoding]::new($false))
+          $aetherDir = Join-Path $env:RUNNER_TEMP "badban-stability-aether"
+          New-Item -ItemType Directory -Force $aetherDir | Out-Null
+          $env:AETHER_MASQUE_H2_KEEPALIVE_SECS = "15"
+          $env:AETHER_MASQUE_H2_KEEPALIVE_TIMEOUT_SECS = "60"
+          $aether = Start-Process "$stage\engine\aether.exe" -ArgumentList "--masque","--h2","--scan","turbo","-4","--tls-verify","--bind","127.0.0.1:18196","--config","$aetherDir\aether.toml","--no-quick-reconnect","--startup-secs","35","--log-level","info" -WorkingDirectory $aetherDir -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP\stability-aether-out.txt" -RedirectStandardError "$env:RUNNER_TEMP\stability-aether-err.txt"
+          $proc = $null
+          try {
+            $trace = $null
+            for ($i = 0; $i -lt 60; $i++) {
+              if ($aether.HasExited) { throw "aether exited during stability test" }
+              try {
+                $trace = & curl.exe -4 -sS -m 10 --socks5-hostname 127.0.0.1:18196 https://www.cloudflare.com/cdn-cgi/trace
+                if ($LASTEXITCODE -eq 0 -and ($trace -join "`n") -match "warp=on") { break }
+              } catch {}
+              Start-Sleep -Seconds 2
+            }
+            if (($trace -join "`n") -notmatch "warp=on") { throw "stability Aether SOCKS5 did not prove WARP: $trace" }
+            ipconfig /flushdns | Out-Null
+            $proc = Start-Process "$stage\engine\sing-box.exe" -ArgumentList "run","-c",$tmp -WorkingDirectory "$stage\engine" -PassThru -RedirectStandardError "$env:RUNNER_TEMP\sb-stability-err.txt" -RedirectStandardOutput "$env:RUNNER_TEMP\sb-stability-out.txt"
+            $adapter = $null
+            for ($i = 0; $i -lt 60; $i++) {
+              if ($proc.HasExited) { throw "sing-box exited during stability test" }
+              $adapter = Get-NetAdapter -ErrorAction SilentlyContinue | Where-Object { $_.Name -like "BadbanStability*" }
+              if ($adapter) { break }
+              Start-Sleep -Milliseconds 500
+            }
+            if (-not $adapter) { throw "stability TUN adapter not created" }
+            Start-Sleep -Seconds 3
+            $aetherPid = $aether.Id
+            $singboxPid = $proc.Id
+            $samples = @()
+            $ips = @()
+            $started = Get-Date
+            # 13 samples x 20s = ~4 minutes of periodic real traffic.
+            for ($n = 0; $n -lt 13; $n++) {
+              if ($aether.HasExited) { throw "aether died at stability sample $n" }
+              if ($proc.HasExited) { throw "sing-box died at stability sample $n" }
+              $timing = & curl.exe -4 -sS -m 30 -o NUL -w "%{time_total}" https://example.com/
+              if ($LASTEXITCODE -ne 0) { throw "HTTPS sample $n through stability TUN failed" }
+              $traceN = & curl.exe -4 -sS -m 30 https://www.cloudflare.com/cdn-cgi/trace
+              if (($traceN -join "`n") -notmatch "warp=on") { throw "sample $n exit is not WARP: $traceN" }
+              $ip = (($traceN | Where-Object { $_ -like "ip=*" }) -replace "ip=","").Trim()
+              if (-not $ip) { throw "sample $n has no exit IP" }
+              $ips += $ip
+              $ms = [math]::Round(([double]$timing) * 1000)
+              $samples += $ms
+              Write-Host "stability sample $n ip=$ip https_ms=$ms elapsed_s=$([int]((Get-Date)-$started).TotalSeconds)"
+              if ($n -lt 12) { Start-Sleep -Seconds 20 }
+            }
+            $duration = [int]((Get-Date) - $started).TotalSeconds
+            $uniqueIps = @($ips | Select-Object -Unique)
+            if ($uniqueIps.Count -ne 1) { throw "exit IP changed during stability test: $($ips -join ', ')" }
+            if ($aether.Id -ne $aetherPid -or $proc.Id -ne $singboxPid) { throw "engine PID changed (reconnect) during stability test" }
+            $aetherLog = (Get-Content "$env:RUNNER_TEMP\stability-aether-out.txt" -Raw -ErrorAction SilentlyContinue) + (Get-Content "$env:RUNNER_TEMP\stability-aether-err.txt" -Raw -ErrorAction SilentlyContinue)
+            $gatewayLines = ([regex]::Matches($aetherLog, "using cloudflare edge")).Count
+            $sorted = @($samples | Sort-Object)
+            $median = $sorted[[int]($sorted.Count / 2)]
+            $result = @(
+              "stability_masque_h2_tun duration_s=$duration samples=$($samples.Count) success=$($samples.Count)/$($samples.Count) exit_ip=$($uniqueIps[0]) ip_start=$($ips[0]) ip_middle=$($ips[6]) ip_end=$($ips[-1]) ip_fixed=true reconnects=0 gateway_selections=$gatewayLines aether_pid=$aetherPid singbox_pid=$singboxPid https_ms_min=$($sorted[0]) https_ms_median=$median https_ms_max=$($sorted[-1])"
+            )
+            $result | Set-Content dist/stability-results.txt -Encoding ascii
+            Write-Host $result
+            if ($gatewayLines -gt 1) { throw "core selected a gateway $gatewayLines times during stability test (reselection)" }
+          } catch {
+            Write-Host "stability test failed: $_"
+            Get-Content "$env:RUNNER_TEMP\stability-aether-out.txt" -ErrorAction SilentlyContinue | Select-Object -Last 40
+            Get-Content "$env:RUNNER_TEMP\stability-aether-err.txt" -ErrorAction SilentlyContinue | Select-Object -Last 40
+            Get-Content "$PWD\dist\stability-engine.log" -ErrorAction SilentlyContinue | Select-Object -Last 40
+            throw
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+            if (-not $aether.HasExited) { Stop-Process -Id $aether.Id -Force }
+            Start-Sleep -Seconds 2
+            ipconfig /flushdns | Out-Null
+          }
+
+      - name: Hard-death reconnect - helper restarts same pinned gateway
+        run: |
+          $ErrorActionPreference = "Stop"
+          # beta.14: kill the Aether leg under a live helper session;
+          # the supervisor must reconnect automatically to the SAME
+          # pinned gateway (restarts >= 1, Connected again, gateway
+          # log names the pin). Kill switch off so the runner is
+          # never locked out; no account/credentials involved.
+          $stage = Resolve-Path "dist/Badban"
+          $pipeName = "WindBro.Helper.CI$PID"
+          $helper = Start-Process "$stage\Badban.exe" -ArgumentList "--helper", $pipeName, $PID -PassThru
+          function Send-Helper($json) {
+            $client = New-Object System.IO.Pipes.NamedPipeClientStream(".", $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
+            $client.Connect(10000)
+            $writer = New-Object System.IO.StreamWriter($client)
+            $reader = New-Object System.IO.StreamReader($client)
+            $writer.WriteLine($json)
+            $writer.Flush()
+            $line = $reader.ReadLine()
+            $client.Dispose()
+            return ($line | ConvertFrom-Json)
+          }
+          try {
+            Start-Sleep -Seconds 2
+            $connect = '{"type":"connect","plan":{"mode":"aether","protocol":"masque_h2","attempts":[{"endpoint":null,"noize":null,"fragment":false,"opener":null,"fragment_size":null,"fragment_delay":null,"sni":null}],"strong_wireguard":false},"allow_lan":true,"kill_switch":false,"label":"CI stability"}'
+            $resp = Send-Helper $connect
+            Write-Host "connect response: $($resp | ConvertTo-Json -Compress -Depth 6)"
+            $status = $null
+            for ($i = 0; $i -lt 60; $i++) {
+              Start-Sleep -Seconds 3
+              $status = (Send-Helper '{"type":"status"}').status
+              $stateName = ($status.state.PSObject.Properties.Name | Select-Object -First 1)
+              if (-not $stateName) { $stateName = [string]$status.state }
+              Write-Host "helper state: $stateName restarts=$($status.restarts)"
+              if ($stateName -eq "Connected") { break }
+              if ($stateName -eq "Failed") { throw "helper connect failed: $($status.state | ConvertTo-Json -Compress)" }
+            }
+            if ($stateName -ne "Connected") { throw "helper never connected (state=$stateName)" }
+            $logText = ($status.log -join "`n")
+            Write-Host "helper log:`n$logText"
+            if ($logText -notmatch "session gateway pinned") { throw "session gateway was not pinned in helper log" }
+            $aetherProcs = Get-Process aether -ErrorAction SilentlyContinue
+            if (-not $aetherProcs) { throw "no aether process to kill" }
+            Write-Host "killing aether leg: $($aetherProcs.Id -join ',')"
+            $aetherProcs | Stop-Process -Force
+            $recovered = $false
+            for ($i = 0; $i -lt 60; $i++) {
+              Start-Sleep -Seconds 3
+              $status = (Send-Helper '{"type":"status"}').status
+              $stateName = ($status.state.PSObject.Properties.Name | Select-Object -First 1)
+              if (-not $stateName) { $stateName = [string]$status.state }
+              Write-Host "after kill: state=$stateName restarts=$($status.restarts)"
+              if ($stateName -eq "Connected" -and $status.restarts -ge 1) { $recovered = $true; break }
+              if ($stateName -eq "Failed") { break }
+            }
+            $logText = ($status.log -join "`n")
+            Write-Host "helper log after kill:`n$logText"
+            if (-not $recovered) { throw "helper did not auto-reconnect after hard death" }
+            if ($logText -notmatch "reconnect succeeded on the same pinned") { throw "reconnect did not name the same pinned chain" }
+            $trace = & curl.exe -4 -sS -m 30 https://www.cloudflare.com/cdn-cgi/trace
+            if (($trace -join "`n") -notmatch "warp=on") { throw "TUN exit after reconnect is not WARP: $trace" }
+            Write-Host "hard-death auto-reconnect ok: restarts=$($status.restarts) exit=$(($trace | Where-Object { $_ -like 'ip=*' }))"
+            $null = Send-Helper '{"type":"disconnect"}'
+          } catch {
+            Write-Host "hard-death test failed: $_"
+            Get-Content "C:\ProgramData\WindBro\helper.log" -ErrorAction SilentlyContinue | Select-Object -Last 60
+            throw
+          } finally {
+            try { $null = Send-Helper '{"type":"shutdown"}' } catch {}
+            Start-Sleep -Seconds 2
+            if (-not $helper.HasExited) { Stop-Process -Id $helper.Id -Force }
+            Get-Process aether, sing-box -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Seconds 2
+            ipconfig /flushdns | Out-Null
+          }
+
       - name: Checksums
         run: |
           $names = @(
-            "Badban-2.0.0-beta.13-setup-x64.exe",
-            "Badban-2.0.0-beta.13-portable-x64.zip",
+            "Badban-2.0.0-beta.14-setup-x64.exe",
+            "Badban-2.0.0-beta.14-portable-x64.zip",
             "protocol-results.txt",
+            "stability-results.txt",
             "gui-screenshot.png"
           )
           $lines = $names | ForEach-Object {
@@ -644,10 +818,11 @@ jobs:
         with:
           name: windbro-windows-x64
           path: |
-            dist/Badban-2.0.0-beta.13-setup-x64.exe
-            dist/Badban-2.0.0-beta.13-portable-x64.zip
+            dist/Badban-2.0.0-beta.14-setup-x64.exe
+            dist/Badban-2.0.0-beta.14-portable-x64.zip
             dist/SHA256SUMS
             dist/protocol-results.txt
+            dist/stability-results.txt
             dist/gui-screenshot.png
           if-no-files-found: error
 
@@ -690,10 +865,11 @@ jobs:
             '```'
           )
           $notes += Get-Content dist/protocol-results.txt
+          $notes += Get-Content dist/stability-results.txt
           $notes += @(
             '```',
             "",
-            "در تب Aether بعد از ورود به Windscribe دکمه «ترکیب با Windscribe» می‌آید: اول Aether وصل و WARP ثابت می‌شود، بعد اعتبار و سرورهای Windscribe از داخل خود Aether گرفته و تست می‌شوند و Windscribe روی آن سوار می‌شود؛ خروجی نهایی Windscribe (فقط TCP). پروب beta.13 اول IP-based است و بعد از reconnect خود Aether ادامه می‌دهد. نصب تازه و ارتقا روی beta.12، ترافیک واقعی زنجیره معکوس و اسکرین‌شات همه حالت‌های UI در همین CI بررسی شده‌اند.",
+            "beta.14 پایداری اول: هیچ مکانیزم دوره‌ای وسط اتصال reconnect/reselect نمی‌کند؛ IP و gateway/host کل سشن پین است و reconnect فقط با مرگ واقعی موتور/TUN و به همان زنجیره پین‌شده انجام می‌شود. باگ MASQUE HTTP/2 (SNI اثبات‌شده اسکن پین نمی‌شد و نردبان روی یک اندپوینت مرده می‌سوخت) درست شد؛ انتظار اتصال محدود است و باکس خطای فارسی قدم بعدی را می‌گوید. تب مخالف هنگام اتصال کم‌رنگ و disabled است. در تنظیمات «بررسی کیفیت اینترنت» DNS/پینگ/جیتر/پکت‌لاس/پورت و هر پنج ترنسپورت را بررسی و بهترین اتصال را پیشنهاد می‌کند. نصب تازه، ارتقا روی beta.13، تست پایداری چنددقیقه‌ای TUN با IP ثابت و صفر reconnect، مرگ پا و reconnect خودکار همان gateway و اسکرین‌شات همه حالت‌ها در همین CI بررسی شده‌اند.",
             "",
             "### SHA-256",
             "",
@@ -703,10 +879,10 @@ jobs:
           $notes += @(
             '```',
             "",
-            "فایل‌ها امضای کد ندارند؛ ممکن است SmartScreen هشدار بدهد. روی beta.12 بدون حذف نصب کنید."
+            "فایل‌ها امضای کد ندارند؛ ممکن است SmartScreen هشدار بدهد. روی beta.13 بدون حذف نصب کنید."
           )
           $notes | Set-Content dist/release-notes.md -Encoding utf8
-          gh release create $env:GITHUB_REF_NAME dist/Badban-2.0.0-beta.13-setup-x64.exe dist/Badban-2.0.0-beta.13-portable-x64.zip dist/SHA256SUMS dist/protocol-results.txt dist/gui-screenshot.png dist/screenshots/*.png `
+          gh release create $env:GITHUB_REF_NAME dist/Badban-2.0.0-beta.14-setup-x64.exe dist/Badban-2.0.0-beta.14-portable-x64.zip dist/SHA256SUMS dist/protocol-results.txt dist/stability-results.txt dist/gui-screenshot.png dist/screenshots/*.png `
             --repo $env:GITHUB_REPOSITORY `
             --title "Badban $env:GITHUB_REF_NAME" `
             --prerelease `

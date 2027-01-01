@@ -83,6 +83,12 @@ impl ConnectBridge {
         self.port
     }
 
+    /// Whether the bridge task is still running (hard-death check).
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.task.as_ref().is_some_and(|task| !task.is_finished())
+    }
+
     /// Stops accepting and closes live relays.
     pub fn stop(&mut self) {
         let _ = self.stop_tx.send(true);
@@ -703,15 +709,98 @@ async fn socks_windscribe_probe_inner(
     hostname: &str,
     creds: &ProxyCreds,
 ) -> Result<Option<String>> {
+    socks_windscribe_probe_inner_pinned(socks_port, hostname, None, creds).await
+}
+
+/// Reverse-chain probe to the session's pinned Windscribe IP.
+///
+/// Beta.14: reconnects must not re-resolve the hostname (DNS
+/// rotation could land on a different server and exit IP). TLS
+/// still verifies the hostname.
+pub async fn socks_windscribe_probe_pinned(
+    socks_port: u16,
+    hostname: &str,
+    address: std::net::IpAddr,
+    creds: &ProxyCreds,
+    timeout: Duration,
+) -> Result<Option<String>> {
+    tokio::time::timeout(
+        timeout,
+        socks_windscribe_probe_inner_pinned(socks_port, hostname, Some(address), creds),
+    )
+    .await
+    .map_err(|_| Error::Engine("reverse chain probe timed out".into()))?
+}
+
+async fn socks_windscribe_probe_inner_pinned(
+    socks_port: u16,
+    hostname: &str,
+    pinned: Option<std::net::IpAddr>,
+    creds: &ProxyCreds,
+) -> Result<Option<String>> {
     let hostname = validate_proxy_hostname(hostname)?;
     let mut last_error: Option<Error> = None;
     for endpoint in ["api.ipify.org", "checkip.amazonaws.com"] {
-        match socks_windscribe_probe_endpoint(socks_port, &hostname, creds, endpoint).await {
+        match socks_windscribe_probe_endpoint(socks_port, &hostname, pinned, creds, endpoint).await
+        {
             Ok(ip) => return Ok(ip),
             Err(error) => last_error = Some(error),
         }
     }
     Err(last_error.unwrap_or_else(|| Error::Engine("reverse chain probe failed".into())))
+}
+
+async fn socks5_connect_ip(
+    socks_port: u16,
+    address: std::net::IpAddr,
+    port: u16,
+) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect(("127.0.0.1", socks_port))
+        .await
+        .map_err(|e| Error::Engine(format!("Aether SOCKS5 connect failed: {e}")))?;
+    let _ = stream.set_nodelay(true);
+    stream
+        .write_all(&[0x05, 0x01, 0x00])
+        .await
+        .map_err(|e| Error::io("SOCKS5 greeting", e))?;
+    if read_exact(&mut stream, 2).await? != [0x05, 0x00] {
+        return Err(Error::Engine("Aether SOCKS5 greeting refused".into()));
+    }
+    let mut request: Vec<u8> = vec![0x05, 0x01, 0x00];
+    match address {
+        std::net::IpAddr::V4(v4) => {
+            request.push(0x01);
+            request.extend_from_slice(&v4.octets());
+        }
+        std::net::IpAddr::V6(v6) => {
+            request.push(0x04);
+            request.extend_from_slice(&v6.octets());
+        }
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    stream
+        .write_all(&request)
+        .await
+        .map_err(|e| Error::io("SOCKS5 CONNECT", e))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| Error::io("SOCKS5 CONNECT flush", e))?;
+    let head = read_exact(&mut stream, 4).await?;
+    if head[0] != 0x05 || head[1] != 0x00 {
+        return Err(Error::Engine(format!(
+            "Aether SOCKS5 CONNECT refused (code {})",
+            head[1]
+        )));
+    }
+    let addr_len = match head[3] {
+        0x01 => 4,
+        0x04 => 16,
+        0x03 => usize::from(read_exact(&mut stream, 1).await?[0]),
+        _ => return Err(Error::Engine("Aether SOCKS5 bad address type".into())),
+    };
+    let _ = read_exact(&mut stream, addr_len + 2).await?;
+    Ok(stream)
 }
 
 async fn socks5_connect(socks_port: u16, host: &str, port: u16) -> Result<TcpStream> {
@@ -765,12 +854,16 @@ async fn socks5_connect(socks_port: u16, host: &str, port: u16) -> Result<TcpStr
 async fn socks_windscribe_probe_endpoint(
     socks_port: u16,
     hostname: &str,
+    pinned: Option<std::net::IpAddr>,
     creds: &ProxyCreds,
     endpoint: &str,
 ) -> Result<Option<String>> {
     let connector = crate::ping::tls_connector()
         .ok_or_else(|| Error::Engine("could not build probe TLS connector".into()))?;
-    let stream = socks5_connect(socks_port, hostname, 443).await?;
+    let stream = match pinned {
+        Some(address) => socks5_connect_ip(socks_port, address, 443).await?,
+        None => socks5_connect(socks_port, hostname, 443).await?,
+    };
     let proxy_name = rustls::pki_types::ServerName::try_from(hostname.to_owned())
         .map_err(|_| Error::Validation("invalid proxy hostname".into()))?;
     let mut tls = connector

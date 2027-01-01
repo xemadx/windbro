@@ -16,10 +16,16 @@
 //!   opens one small new CONNECT (like any app flow would) and never
 //!   touches the tunnel or existing connections;
 //! - a probe that succeeds with a different public IP only updates the
-//!   displayed IP — no restart, no host change;
-//! - only repeated consecutive probe failures (or the engine dying)
-//!   declare the connection lost; then the helper reconnects to the
-//!   *same pinned host* with bounded exponential backoff and the UI
+//!   displayed IP and logs the provider-side rotation by name — no
+//!   restart, no host change;
+//! - beta.14 (Emad: stability first, no mid-session reconnect): probe
+//!   failures NEVER tear the connection down. A probe endpoint can be
+//!   rate-limited or blocked while the tunnel itself is fine, and
+//!   beta.13 killed working tunnels after 3 failed probes — the user
+//!   then had to toggle off/on. Probes are observation and logging
+//!   only. Reconnect happens only on hard death (sing-box / Aether /
+//!   bridge process gone, TUN adapter gone), always to the *same
+//!   pinned host/chain* with bounded exponential backoff, and the UI
 //!   shows "Reconnecting…" instead of a fake "Connected";
 //! - a manual disconnect disarms the watchdog: it must never fight the
 //!   user by reconnecting on its own.
@@ -36,14 +42,15 @@ use std::time::Duration;
 
 /// How often a healthy connection is probed. One tiny HTTPS request
 /// through the proxy; negligible traffic, no effect on open flows.
-pub const PROBE_INTERVAL: Duration = Duration::from_secs(20);
+pub const PROBE_INTERVAL: Duration = Duration::from_secs(30);
 /// Delay before re-probing after a failure, so a real drop is confirmed
 /// quickly without declaring death on a single transient loss.
-pub const PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(4);
+pub const PROBE_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// Hard timeout for one probe endpoint attempt.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Consecutive probe failures required before the connection is
-/// declared lost and a reconnect starts.
+/// Consecutive probe failures after which the log line escalates to
+/// a named warning. beta.14: this never triggers a reconnect by
+/// itself — only hard engine death does (see module docs).
 pub const FAILURES_BEFORE_RECONNECT: u32 = 3;
 /// Maximum automatic reconnect attempts (to the same pinned host)
 /// before giving up with an honest `Failed` state.
@@ -83,8 +90,9 @@ pub enum ProbeOutcome {
         /// Consecutive failures so far.
         failures: u32,
     },
-    /// Repeated probe failures: the connection is lost. Reconnect to
-    /// the same pinned host; never keep showing Connected.
+    /// Kept for API compatibility; beta.14 probe failures never
+    /// produce this — a periodic probe must not reconnect a working
+    /// tunnel. Hard death is detected from the processes/TUN.
     Dead,
     /// The watchdog is disarmed (manual disconnect / superseded
     /// session): ignore the result, never reconnect.
@@ -149,21 +157,24 @@ impl Watchdog {
         ProbeOutcome::Healthy { ip_changed }
     }
 
-    /// Records a failed probe. Only [`FAILURES_BEFORE_RECONNECT`]
-    /// failures in a row declare the connection dead, so one transient
-    /// loss never tears down a working tunnel (and its open flows).
+    /// Records a failed probe. beta.14: always `Suspect`, never
+    /// `Dead` — no periodic mechanism may reconnect/reselect a live
+    /// session. The helper logs each failure with its reason and
+    /// keeps the tunnel exactly as it is.
     pub const fn on_probe_failure(&mut self) -> ProbeOutcome {
         if !self.armed {
             return ProbeOutcome::Ignored;
         }
         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-        if self.consecutive_failures >= FAILURES_BEFORE_RECONNECT {
-            ProbeOutcome::Dead
-        } else {
-            ProbeOutcome::Suspect {
-                failures: self.consecutive_failures,
-            }
+        ProbeOutcome::Suspect {
+            failures: self.consecutive_failures,
         }
+    }
+
+    /// Consecutive probe failures so far (for log lines).
+    #[must_use]
+    pub const fn consecutive_failures(&self) -> u32 {
+        self.consecutive_failures
     }
 
     /// Delay until the next probe: the normal interval when healthy,
@@ -282,19 +293,22 @@ mod tests {
     }
 
     #[test]
-    fn death_needs_repeated_consecutive_failures() {
+    fn probe_failures_never_reconnect_a_live_session() {
+        // beta.14 stability rule: however many periodic probes fail,
+        // the outcome is only ever Suspect — reconnect is reserved
+        // for hard engine/TUN death, never for a probe endpoint.
         let mut wd = watchdog();
-        assert_eq!(wd.on_probe_failure(), ProbeOutcome::Suspect { failures: 1 });
-        assert_eq!(wd.next_probe_delay(), PROBE_RETRY_INTERVAL);
-        assert_eq!(wd.on_probe_failure(), ProbeOutcome::Suspect { failures: 2 });
-        // One success in between resets the streak: no false death.
+        for failures in 1..=20 {
+            assert_eq!(wd.on_probe_failure(), ProbeOutcome::Suspect { failures });
+        }
+        assert_eq!(wd.consecutive_failures(), 20);
+        // One success resets the streak.
         assert!(matches!(
             wd.on_probe_success(None),
             ProbeOutcome::Healthy { .. }
         ));
+        assert_eq!(wd.consecutive_failures(), 0);
         assert_eq!(wd.on_probe_failure(), ProbeOutcome::Suspect { failures: 1 });
-        assert_eq!(wd.on_probe_failure(), ProbeOutcome::Suspect { failures: 2 });
-        assert_eq!(wd.on_probe_failure(), ProbeOutcome::Dead);
     }
 
     #[test]

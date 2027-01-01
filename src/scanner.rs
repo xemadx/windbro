@@ -81,6 +81,14 @@ pub fn aether_command(binary: &Path, args: &[String], work_dir: &Path) -> Comman
         .env("TEMP", work_dir)
         .env("TMP", work_dir)
         .env("AETHER_TLS_VERIFY", "1")
+        // beta.14 stability/quality: h2 PING every 15s keeps NAT
+        // mappings alive, but a 60s pong deadline means a brief
+        // stall never tears the tunnel down into a reconnect.
+        // Inner TCP keepalive 30s (core default 60s) detects a dead
+        // peer sooner without touching live flows.
+        .env("AETHER_MASQUE_H2_KEEPALIVE_SECS", "15")
+        .env("AETHER_MASQUE_H2_KEEPALIVE_TIMEOUT_SECS", "60")
+        .env("AETHER_TCP_KEEPALIVE_SECS", "30")
         .env_remove("AETHER_ECH");
     crate::platform::hide_console(&mut command);
     command
