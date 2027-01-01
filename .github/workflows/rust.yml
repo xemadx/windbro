@@ -737,12 +737,16 @@ jobs:
           $pipeName = "WindBro.Helper.CI$PID"
           $helper = Start-Process "$stage\Badban.exe" -ArgumentList "--helper", $pipeName, $PID -PassThru
           function Send-Helper($json) {
+            # Badban.exe is a GUI-subsystem exe: PowerShell does not
+            # wait for it with &, so use Start-Process -Wait.
             $encoded = "b64:" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+            $outFile = "$env:RUNNER_TEMP\helper-request.out"
             $errFile = "$env:RUNNER_TEMP\helper-request.err"
-            $out = & "$stage\Badban.exe" --helper-request $pipeName $encoded 2>$errFile
-            if ($LASTEXITCODE -ne 0) {
+            $proc = Start-Process "$stage\Badban.exe" -ArgumentList "--helper-request", $pipeName, $encoded -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError $errFile
+            $out = Get-Content $outFile -ErrorAction SilentlyContinue
+            if ($proc.ExitCode -ne 0) {
               $errText = Get-Content $errFile -Raw -ErrorAction SilentlyContinue
-              throw "helper-request failed ($LASTEXITCODE): $out $errText"
+              throw "helper-request failed ($($proc.ExitCode)): $out $errText"
             }
             return (($out | Select-Object -Last 1) | ConvertFrom-Json)
           }
