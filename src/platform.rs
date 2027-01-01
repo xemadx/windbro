@@ -229,6 +229,7 @@ mod stub {
     }
 }
 
+/// CI-only helper pipe client (demo feature); Windows-only.
 #[cfg(all(not(windows), feature = "demo"))]
 pub fn helper_request_cli(_pipe_name: &str, _request_json: &str) -> Result<String> {
     Err(Error::Helper("helper pipe is Windows-only".into()))
