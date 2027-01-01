@@ -326,9 +326,7 @@ async fn socks_warp_probe_inner(socks_port: u16, ip_based: bool) -> Result<WarpT
     let stage = if ip_based { "ip" } else { "domain" };
     let mut stream = TcpStream::connect(("127.0.0.1", socks_port))
         .await
-        .map_err(|error| {
-            Error::Engine(format!("{stage} stage SOCKS5 connect failed: {error}"))
-        })?;
+        .map_err(|error| Error::Engine(format!("{stage} stage SOCKS5 connect failed: {error}")))?;
     let _ = stream.set_nodelay(true);
     stream
         .write_all(&[0x05, 0x01, 0x00])
