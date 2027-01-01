@@ -1229,6 +1229,23 @@ impl HelperClient {
     }
 }
 
+/// CI-only helper pipe client (`--helper-request`, demo feature):
+/// the pipe only accepts this exact executable as client, so the
+/// hard-death reconnect test drives the helper through the app
+/// itself instead of weakening that check for a script.
+#[cfg(feature = "demo")]
+pub fn helper_request_cli(pipe_name: &str, request_json: &str) -> Result<String> {
+    let request: HelperRequest = serde_json::from_str(request_json)
+        .map_err(|e| Error::Helper(format!("invalid helper request json: {e}")))?;
+    let client = HelperClient {
+        pipe_name: pipe_name.to_owned(),
+        process: None,
+    };
+    let response = client.request_with_timeout(&request, Duration::from_secs(15))?;
+    serde_json::to_string(&response)
+        .map_err(|e| Error::Helper(format!("encode helper response: {e}")))
+}
+
 /// Launches the elevated helper (UAC prompt) and waits until it answers.
 pub fn launch_helper() -> Result<HelperClient> {
     let pipe_name = random_pipe_name();

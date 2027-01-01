@@ -729,18 +729,17 @@ jobs:
           # log names the pin). Kill switch off so the runner is
           # never locked out; no account/credentials involved.
           $stage = Resolve-Path "dist/Badban"
+          # The helper pipe only accepts this exact executable as a
+          # client (by design), so drive it with the demo build of
+          # the same app copied over the staged exe. Release
+          # setup/portable were already built from the non-demo exe.
+          Copy-Item "dist/demo/Badban.exe" "$stage\Badban.exe" -Force
           $pipeName = "WindBro.Helper.CI$PID"
           $helper = Start-Process "$stage\Badban.exe" -ArgumentList "--helper", $pipeName, $PID -PassThru
           function Send-Helper($json) {
-            $client = New-Object System.IO.Pipes.NamedPipeClientStream(".", $pipeName, [System.IO.Pipes.PipeDirection]::InOut)
-            $client.Connect(10000)
-            $writer = New-Object System.IO.StreamWriter($client)
-            $reader = New-Object System.IO.StreamReader($client)
-            $writer.WriteLine($json)
-            $writer.Flush()
-            $line = $reader.ReadLine()
-            $client.Dispose()
-            return ($line | ConvertFrom-Json)
+            $out = & "$stage\Badban.exe" --helper-request $pipeName $json
+            if ($LASTEXITCODE -ne 0) { throw "helper-request failed: $out" }
+            return (($out | Select-Object -Last 1) | ConvertFrom-Json)
           }
           try {
             Start-Sleep -Seconds 2

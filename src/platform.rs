@@ -229,14 +229,23 @@ mod stub {
     }
 }
 
+#[cfg(all(not(windows), feature = "demo"))]
+pub fn helper_request_cli(_pipe_name: &str, _request_json: &str) -> Result<String> {
+    Err(Error::Helper("helper pipe is Windows-only".into()))
+}
+
 #[cfg(not(windows))]
 pub use stub::{
     HelperClient, JobGuard, KillSwitchGuard, acquire_single_instance, is_elevated, launch_helper,
     protect_secret, serve_helper_pipe, tun_counters, tun_interface_index, unprotect_secret,
 };
+#[cfg(all(windows, feature = "demo"))]
+pub use windows_impl::helper_request_cli;
 
 #[cfg(windows)]
 mod windows_impl;
+#[cfg(all(windows, feature = "demo"))]
+pub use windows_impl::helper_request_cli;
 #[cfg(windows)]
 pub use windows_impl::{
     HelperClient, JobGuard, KillSwitchGuard, acquire_single_instance, is_elevated, launch_helper,

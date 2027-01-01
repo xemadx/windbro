@@ -63,6 +63,31 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        Some("--helper-request") => {
+            // CI hard-death test client; demo feature only.
+            #[cfg(feature = "demo")]
+            {
+                let (Some(pipe_name), Some(request_json)) = (args.get(2), args.get(3)) else {
+                    eprintln!("usage: Badban --helper-request <pipe-name> <json>");
+                    return ExitCode::FAILURE;
+                };
+                match windbro::platform::helper_request_cli(pipe_name, request_json) {
+                    Ok(response) => {
+                        println!("{response}");
+                        ExitCode::SUCCESS
+                    }
+                    Err(error) => {
+                        eprintln!("helper request failed: {error}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            #[cfg(not(feature = "demo"))]
+            {
+                eprintln!("--helper-request is only available in demo builds");
+                ExitCode::FAILURE
+            }
+        }
         Some("--helper") => {
             let Some(pipe_name) = args.get(2) else {
                 eprintln!("usage: Badban --helper <pipe-name> [parent-pid]");
