@@ -240,8 +240,6 @@ pub use stub::{
     HelperClient, JobGuard, KillSwitchGuard, acquire_single_instance, is_elevated, launch_helper,
     protect_secret, serve_helper_pipe, tun_counters, tun_interface_index, unprotect_secret,
 };
-#[cfg(all(windows, feature = "demo"))]
-pub use windows_impl::helper_request_cli;
 
 #[cfg(windows)]
 mod windows_impl;
