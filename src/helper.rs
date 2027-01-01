@@ -1440,7 +1440,14 @@ impl Helper {
             }
         }
 
-        let deadline_at = Instant::now() + deadline;
+        let mut deadline_at = Instant::now() + deadline;
+        // beta.13: Aether may drop (keepalive broken pipe) and
+        // reconnect itself on the same SOCKS port; Emad's beta.12
+        // log showed exactly that while the 30s attempt deadline
+        // killed a recovering tunnel. Extend (bounded, +60s total)
+        // whenever the log shows warp-on / socks listening again.
+        let hard_deadline = deadline_at + Duration::from_secs(60);
+        let mut seen_log_len = 0_usize;
         let mut last_error = "no attempt".to_owned();
         loop {
             if !self.is_current(generation) {
@@ -1459,6 +1466,25 @@ impl Helper {
                 let tail = last_log_summary(&last_lines);
                 self.stop_child_exact(generation);
                 return Err(Error::Engine(format!("Aether exited ({status}){tail}")));
+            }
+            {
+                let lines = match last_lines.lock() {
+                    Ok(guard) => guard.clone(),
+                    Err(poisoned) => poisoned.into_inner().clone(),
+                };
+                if lines.len() != seen_log_len {
+                    seen_log_len = lines.len();
+                    if lines.iter().any(|line| {
+                        line.contains("warp on")
+                            || line.contains("socks5 server listening")
+                            || line.contains("tunnel validated")
+                    }) && deadline_at < hard_deadline
+                    {
+                        deadline_at = (Instant::now() + Duration::from_secs(30))
+                            .min(hard_deadline)
+                            .max(deadline_at);
+                    }
+                }
             }
             if Instant::now() >= deadline_at {
                 let tail = last_log_summary(&last_lines);

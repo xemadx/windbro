@@ -145,7 +145,7 @@ jobs:
           }
           $exe = Get-Item "$stage/Badban.exe"
           Write-Host "Badban.exe size: $($exe.Length) bytes"
-          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Badban-2.0.0-beta.12-portable-x64.zip" -Force
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/Badban-2.0.0-beta.13-portable-x64.zip" -Force
 
       - name: Real tunnel traffic test (mock proxy, DNS + HTTP + HTTPS through TUN)
         run: |
@@ -262,14 +262,14 @@ jobs:
       - name: Build NSIS installer
         run: |
           makensis /VERSION
-          makensis /DSTAGE_DIR="$PWD\dist\Badban" /DOUT_FILE="$PWD\dist\Badban-2.0.0-beta.12-setup-x64.exe" installer\windbro.nsi
+          makensis /DSTAGE_DIR="$PWD\dist\Badban" /DOUT_FILE="$PWD\dist\Badban-2.0.0-beta.13-setup-x64.exe" installer\windbro.nsi
           if ($LASTEXITCODE -ne 0) { throw "makensis failed" }
 
       - name: Smoke test silent install and uninstall
         run: |
           $ErrorActionPreference = "Stop"
           $installDir = Join-Path $env:RUNNER_TEMP "BadbanSmoke"
-          $setup = Resolve-Path "dist/Badban-2.0.0-beta.12-setup-x64.exe"
+          $setup = Resolve-Path "dist/Badban-2.0.0-beta.13-setup-x64.exe"
           $proc = Start-Process $setup -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "installer exited $($proc.ExitCode)" }
           foreach ($file in @("Badban.exe", "engine\sing-box.exe", "engine\libcronet.dll", "engine\wintun.dll", "engine\aether.exe", "engine\LICENSE-aether", "uninstall.exe")) {
@@ -287,21 +287,21 @@ jobs:
           if (Test-Path (Join-Path $installDir "Badban.exe")) { throw "uninstall left Badban.exe behind" }
           Write-Host "smoke test ok"
 
-      - name: Upgrade smoke over published beta.11
+      - name: Upgrade smoke over published beta.12
         run: |
           $ErrorActionPreference = "Stop"
           $installDir = Join-Path $env:RUNNER_TEMP "BadbanUpgrade"
           $beta11 = Join-Path $env:RUNNER_TEMP "Badban-beta11-setup.exe"
-          Invoke-WebRequest "https://github.com/xemadx/windbro/releases/download/v2.0.0-beta.11/Badban-2.0.0-beta.11-setup-x64.exe" -OutFile $beta11
+          Invoke-WebRequest "https://github.com/xemadx/windbro/releases/download/v2.0.0-beta.12/Badban-2.0.0-beta.12-setup-x64.exe" -OutFile $beta11
           $hash = (Get-FileHash $beta11 -Algorithm SHA256).Hash.ToLowerInvariant()
-          if ($hash -ne "1314a93bf11ea67fc29feb6374e46fe01dc7648049abffc12285589ade841a59") { throw "beta.11 setup hash mismatch: $hash" }
+          if ($hash -ne "58242b683937f911ad1ac65d246a83e41934649f5481f757a8a392fd98aab13d") { throw "beta.12 setup hash mismatch: $hash" }
           $proc = Start-Process $beta11 -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "beta.11 installer exited $($proc.ExitCode)" }
-          if (-not (Test-Path (Join-Path $installDir "Badban.exe"))) { throw "beta.11 install missing Badban.exe" }
-          if (-not (Test-Path (Join-Path $installDir "engine\aether.exe"))) { throw "beta.11 install missing aether.exe" }
-          $setup = Resolve-Path "dist/Badban-2.0.0-beta.12-setup-x64.exe"
+          if ($proc.ExitCode -ne 0) { throw "beta.12 installer exited $($proc.ExitCode)" }
+          if (-not (Test-Path (Join-Path $installDir "Badban.exe"))) { throw "beta.12 install missing Badban.exe" }
+          if (-not (Test-Path (Join-Path $installDir "engine\aether.exe"))) { throw "beta.12 install missing aether.exe" }
+          $setup = Resolve-Path "dist/Badban-2.0.0-beta.13-setup-x64.exe"
           $proc = Start-Process $setup -ArgumentList "/S", "/D=$installDir" -Wait -PassThru
-          if ($proc.ExitCode -ne 0) { throw "beta.12 upgrade installer exited $($proc.ExitCode)" }
+          if ($proc.ExitCode -ne 0) { throw "beta.13 upgrade installer exited $($proc.ExitCode)" }
           foreach ($file in @("Badban.exe", "engine\sing-box.exe", "engine\aether.exe", "engine\LICENSE-aether", "uninstall.exe")) {
             if (-not (Test-Path (Join-Path $installDir $file))) { throw "upgraded file missing: $file" }
           }
@@ -309,7 +309,7 @@ jobs:
           $proc = Start-Process (Join-Path $installDir "Badban.exe") -ArgumentList "--version" -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err"
           Get-Content $outFile -ErrorAction SilentlyContinue
           if ($proc.ExitCode -ne 0) { throw "upgraded --version exited $($proc.ExitCode)" }
-          if ((Get-Content $outFile -Raw) -notmatch "2.0.0-beta.12") { throw "upgraded version is not beta.12" }
+          if ((Get-Content $outFile -Raw) -notmatch "2.0.0-beta.13") { throw "upgraded version is not beta.13" }
           $proc = Start-Process (Join-Path $installDir "Badban.exe") -ArgumentList "--self-test" -Wait -PassThru -RedirectStandardOutput $outFile -RedirectStandardError "$outFile.err"
           Get-Content $outFile -ErrorAction SilentlyContinue
           Get-Content "$outFile.err" -ErrorAction SilentlyContinue
@@ -318,7 +318,7 @@ jobs:
           $proc = Start-Process $uninstaller -ArgumentList "/S", "_?=$installDir" -Wait -PassThru
           if ($proc.ExitCode -ne 0) { throw "upgraded uninstaller exited $($proc.ExitCode)" }
           if (Test-Path (Join-Path $installDir "engine\aether.exe")) { throw "uninstall left aether.exe behind" }
-          Write-Host "upgrade beta.11 -> beta.12 smoke ok"
+          Write-Host "upgrade beta.12 -> beta.13 smoke ok"
 
       - name: GUI screenshot smoke (best effort)
         continue-on-error: true
@@ -626,8 +626,8 @@ jobs:
       - name: Checksums
         run: |
           $names = @(
-            "Badban-2.0.0-beta.12-setup-x64.exe",
-            "Badban-2.0.0-beta.12-portable-x64.zip",
+            "Badban-2.0.0-beta.13-setup-x64.exe",
+            "Badban-2.0.0-beta.13-portable-x64.zip",
             "protocol-results.txt",
             "gui-screenshot.png"
           )
@@ -644,8 +644,8 @@ jobs:
         with:
           name: windbro-windows-x64
           path: |
-            dist/Badban-2.0.0-beta.12-setup-x64.exe
-            dist/Badban-2.0.0-beta.12-portable-x64.zip
+            dist/Badban-2.0.0-beta.13-setup-x64.exe
+            dist/Badban-2.0.0-beta.13-portable-x64.zip
             dist/SHA256SUMS
             dist/protocol-results.txt
             dist/gui-screenshot.png
@@ -693,7 +693,7 @@ jobs:
           $notes += @(
             '```',
             "",
-            "در تب Aether بعد از ورود به Windscribe دکمه «ترکیب با Windscribe» می‌آید: اول Aether وصل و WARP ثابت می‌شود، بعد اعتبار و سرورهای Windscribe از داخل خود Aether گرفته و تست می‌شوند و Windscribe روی آن سوار می‌شود؛ خروجی نهایی Windscribe (فقط TCP). باگ beta.11 که ترکیب وصل نمی‌شد در beta.12 رفع شد. نصب تازه و ارتقا روی beta.11، ترافیک واقعی زنجیره معکوس و اسکرین‌شات همه حالت‌های UI در همین CI بررسی شده‌اند.",
+            "در تب Aether بعد از ورود به Windscribe دکمه «ترکیب با Windscribe» می‌آید: اول Aether وصل و WARP ثابت می‌شود، بعد اعتبار و سرورهای Windscribe از داخل خود Aether گرفته و تست می‌شوند و Windscribe روی آن سوار می‌شود؛ خروجی نهایی Windscribe (فقط TCP). پروب beta.13 اول IP-based است و بعد از reconnect خود Aether ادامه می‌دهد. نصب تازه و ارتقا روی beta.12، ترافیک واقعی زنجیره معکوس و اسکرین‌شات همه حالت‌های UI در همین CI بررسی شده‌اند.",
             "",
             "### SHA-256",
             "",
@@ -703,10 +703,10 @@ jobs:
           $notes += @(
             '```',
             "",
-            "فایل‌ها امضای کد ندارند؛ ممکن است SmartScreen هشدار بدهد. روی beta.11 بدون حذف نصب کنید."
+            "فایل‌ها امضای کد ندارند؛ ممکن است SmartScreen هشدار بدهد. روی beta.12 بدون حذف نصب کنید."
           )
           $notes | Set-Content dist/release-notes.md -Encoding utf8
-          gh release create $env:GITHUB_REF_NAME dist/Badban-2.0.0-beta.12-setup-x64.exe dist/Badban-2.0.0-beta.12-portable-x64.zip dist/SHA256SUMS dist/protocol-results.txt dist/gui-screenshot.png dist/screenshots/*.png `
+          gh release create $env:GITHUB_REF_NAME dist/Badban-2.0.0-beta.13-setup-x64.exe dist/Badban-2.0.0-beta.13-portable-x64.zip dist/SHA256SUMS dist/protocol-results.txt dist/gui-screenshot.png dist/screenshots/*.png `
             --repo $env:GITHUB_REPOSITORY `
             --title "Badban $env:GITHUB_REF_NAME" `
             --prerelease `

@@ -269,27 +269,45 @@ where
     }
 }
 
-/// SOCKS5 probe through Aether: CONNECT `www.cloudflare.com:443`, TLS,
-/// `GET /cdn-cgi/trace`. Proves the SOCKS5 leg carries real TCP and
-/// the exit really is WARP; returns the WARP exit trace.
+/// SOCKS5 probe through Aether (beta.13): IP-based first
+/// (CONNECT 1.1.1.1:443, no DNS inside the tunnel — Emad's beta.12
+/// log showed Aether up with `warp on` while the domain probe hung,
+/// likely on in-tunnel DNS), TLS SNI `www.cloudflare.com`,
+/// `GET /cdn-cgi/trace`; domain CONNECT as fallback. Each stage
+/// names itself in the error so diagnostics pinpoint the hang.
 pub async fn socks_warp_probe(socks_port: u16, timeout: Duration) -> Result<WarpTrace> {
-    tokio::time::timeout(timeout, socks_warp_probe_inner(socks_port))
-        .await
-        .map_err(|_| Error::Engine("Aether SOCKS5 probe timed out".into()))?
+    let half = (timeout / 2).max(Duration::from_secs(2));
+    match tokio::time::timeout(half, socks_warp_probe_inner(socks_port, true)).await {
+        Ok(Ok(trace)) => Ok(trace),
+        Ok(Err(ip_error)) => {
+            match tokio::time::timeout(half, socks_warp_probe_inner(socks_port, false)).await {
+                Ok(Ok(trace)) => Ok(trace),
+                Ok(Err(domain_error)) => Err(Error::Engine(format!(
+                    "Aether SOCKS5 probe failed (ip: {ip_error}; domain: {domain_error})"
+                ))),
+                Err(_) => Err(Error::Engine(format!(
+                    "Aether SOCKS5 probe timed out at domain stage (ip: {ip_error})"
+                ))),
+            }
+        }
+        Err(_) => {
+            match tokio::time::timeout(half, socks_warp_probe_inner(socks_port, false)).await {
+                Ok(Ok(trace)) => Ok(trace),
+                Ok(Err(domain_error)) => Err(Error::Engine(format!(
+                    "Aether SOCKS5 probe failed (ip stage timed out; domain: {domain_error})"
+                ))),
+                Err(_) => Err(Error::Engine(
+                    "Aether SOCKS5 probe timed out (ip and domain stages)".into(),
+                )),
+            }
+        }
+    }
 }
 
-async fn socks_warp_probe_inner(socks_port: u16) -> Result<WarpTrace> {
-    let mut stream = TcpStream::connect(("127.0.0.1", socks_port))
-        .await
-        .map_err(|error| Error::Engine(format!("Aether SOCKS5 connect failed: {error}")))?;
-    let _ = stream.set_nodelay(true);
-    stream
-        .write_all(&[0x05, 0x01, 0x00])
-        .await
-        .map_err(|error| Error::io("SOCKS5 greeting", error))?;
-    let greeting = read_exact(&mut stream, 2).await?;
-    if greeting != [0x05, 0x00] {
-        return Err(Error::Engine("Aether SOCKS5 greeting refused".into()));
+/// SOCKS5 CONNECT request bytes: IPv4 1.1.1.1:443 or domain form.
+fn socks_connect_request(ip_based: bool) -> Vec<u8> {
+    if ip_based {
+        return vec![0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x01, 0xbb];
     }
     let host = b"www.cloudflare.com";
     let mut request = vec![
@@ -301,8 +319,27 @@ async fn socks_warp_probe_inner(socks_port: u16) -> Result<WarpTrace> {
     ];
     request.extend_from_slice(host);
     request.extend_from_slice(&443_u16.to_be_bytes());
+    request
+}
+
+async fn socks_warp_probe_inner(socks_port: u16, ip_based: bool) -> Result<WarpTrace> {
+    let stage = if ip_based { "ip" } else { "domain" };
+    let mut stream = TcpStream::connect(("127.0.0.1", socks_port))
+        .await
+        .map_err(|error| {
+            Error::Engine(format!("{stage} stage SOCKS5 connect failed: {error}"))
+        })?;
+    let _ = stream.set_nodelay(true);
     stream
-        .write_all(&request)
+        .write_all(&[0x05, 0x01, 0x00])
+        .await
+        .map_err(|error| Error::io("SOCKS5 greeting", error))?;
+    let greeting = read_exact(&mut stream, 2).await?;
+    if greeting != [0x05, 0x00] {
+        return Err(Error::Engine("Aether SOCKS5 greeting refused".into()));
+    }
+    stream
+        .write_all(&socks_connect_request(ip_based))
         .await
         .map_err(|error| Error::io("SOCKS5 CONNECT", error))?;
     stream
@@ -312,7 +349,7 @@ async fn socks_warp_probe_inner(socks_port: u16) -> Result<WarpTrace> {
     let head = read_exact(&mut stream, 4).await?;
     if head[0] != 0x05 || head[1] != 0x00 {
         return Err(Error::Engine(format!(
-            "Aether SOCKS5 CONNECT refused (code {})",
+            "{stage} stage SOCKS5 CONNECT refused (code {})",
             head[1]
         )));
     }
@@ -331,7 +368,7 @@ async fn socks_warp_probe_inner(socks_port: u16) -> Result<WarpTrace> {
     let mut tls = connector
         .connect(server_name, stream)
         .await
-        .map_err(|error| Error::Engine(format!("WARP trace TLS failed: {error}")))?;
+        .map_err(|error| Error::Engine(format!("{stage} stage WARP trace TLS failed: {error}")))?;
     tls.write_all(
         b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: www.cloudflare.com\r\n\
           User-Agent: Badban/2.0\r\nConnection: close\r\n\r\n",
@@ -350,7 +387,8 @@ async fn socks_warp_probe_inner(socks_port: u16) -> Result<WarpTrace> {
     let body = text
         .split_once("\r\n\r\n")
         .map_or_else(|| text.as_ref(), |(_, body)| body);
-    parse_warp_trace(body).ok_or_else(|| Error::Engine("WARP trace body was invalid".into()))
+    parse_warp_trace(body)
+        .ok_or_else(|| Error::Engine(format!("{stage} stage WARP trace body was invalid")))
 }
 
 async fn read_exact(stream: &mut TcpStream, count: usize) -> Result<Vec<u8>> {
@@ -816,6 +854,17 @@ mod tests {
             password: zeroize::Zeroizing::new("p".into()),
         };
         assert!(ConnectBridge::start(runtime.handle(), &host, creds).is_err());
+    }
+
+    #[test]
+    fn socks_probe_request_ip_first_no_dns() {
+        assert_eq!(
+            socks_connect_request(true),
+            vec![0x05, 0x01, 0x00, 0x01, 1, 1, 1, 1, 0x01, 0xbb]
+        );
+        let domain = socks_connect_request(false);
+        assert_eq!(domain[3], 0x03);
+        assert!(domain.ends_with(&443_u16.to_be_bytes()));
     }
 
     #[test]

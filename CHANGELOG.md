@@ -1,3 +1,17 @@
+## 2.0.0-beta.13 — WARP probe IP-first, survives Aether reconnect
+
+- Fix from Emad's beta.12 diagnostics: Aether connected with
+  `warp on` but the domain SOCKS5 probe timed out and the 30s
+  attempt deadline killed the tunnel while Aether reconnected
+  itself after a keepalive broken pipe.
+- Probe now CONNECTs 1.1.1.1:443 first (no in-tunnel DNS), TLS
+  SNI www.cloudflare.com, trace warp=on; domain form fallback;
+  each stage names itself in diagnostics.
+- Attempt deadline extends (bounded +60s) when the Aether log
+  shows warp-on / socks listening / tunnel validated again.
+- CI: fresh install, upgrade over published beta.12, real
+  reverse-chain TUN traffic, all protocols, screenshots.
+
 ## 2.0.0-beta.12 — reverse chain actually connects (Aether first)
 
 - Fix: Aether alone connected but «ترکیب با Windscribe» never did.
