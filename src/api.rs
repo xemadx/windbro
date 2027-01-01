@@ -173,6 +173,17 @@ pub fn parse_credentials(data: &Value) -> Result<ProxyCreds> {
     })
 }
 
+/// Parses the API `health` field: live load as a percent of
+/// capacity (0 = idle, 100 = full; lower is emptier). Anything
+/// outside 0..=100 is treated as absent, never clamped into a
+/// fabricated number.
+fn parse_load_pct(value: Option<&Value>) -> Option<u8> {
+    match as_i64(value) {
+        Some(n) if (0..=100).contains(&n) => u8::try_from(n).ok(),
+        _ => None,
+    }
+}
+
 /// Parses the server list, dropping any host that fails the allowlist.
 pub fn parse_server_list(data: &Value) -> Result<Vec<DataCenter>> {
     let locations = data
@@ -212,6 +223,7 @@ pub fn parse_server_list(data: &Value) -> Result<Vec<DataCenter>> {
                         hosts.push(ProxyHost {
                             hostname,
                             weight: as_i64(raw.get("weight")).unwrap_or(1),
+                            load_pct: parse_load_pct(raw.get("health")),
                         });
                     }
                 }
@@ -219,14 +231,35 @@ pub fn parse_server_list(data: &Value) -> Result<Vec<DataCenter>> {
             if hosts.is_empty() {
                 continue;
             }
+            // Preference: API weight first, then emptier host
+            // (lower load), then hostname for stability. Hosts
+            // without load data sort after measured ones.
             hosts.sort_by(|a, b| {
                 b.weight
                     .cmp(&a.weight)
+                    .then_with(|| {
+                        a.load_pct
+                            .unwrap_or(u8::MAX)
+                            .cmp(&b.load_pct.unwrap_or(u8::MAX))
+                    })
                     .then_with(|| a.hostname.cmp(&b.hostname))
             });
             hosts.dedup_by(|a, b| a.hostname == b.hostname);
             hosts.truncate(MAX_TUNNEL_HOSTS);
+            // Group load: the API's own group `health`; if absent,
+            // the mean of its hosts' measured loads (still real
+            // API data, never an estimate).
+            let load_pct = parse_load_pct(group.get("health")).or_else(|| {
+                let loads: Vec<u8> = hosts.iter().filter_map(|h| h.load_pct).collect();
+                if loads.is_empty() {
+                    None
+                } else {
+                    let sum: u32 = loads.iter().map(|n| u32::from(*n)).sum();
+                    u8::try_from(sum / u32::try_from(loads.len()).unwrap_or(1)).ok()
+                }
+            });
             out.push(DataCenter {
+                load_pct,
                 id: as_i64(group.get("id")).unwrap_or(0),
                 country_code: country_code.clone(),
                 country_name: country_name.clone(),
@@ -602,10 +635,11 @@ mod tests {
             "premium_only": 0,
             "groups": [{
                 "id": 1, "city": "Amsterdam", "nick": "Canal", "pro": 0,
+                "health": 12, "link_speed": "10000",
                 "hosts": [
-                    { "hostname": "ams-001.windscribe.com", "weight": 10 },
-                    { "hostname": "evil.example.com", "weight": 99 },
-                    { "hostname": "ams-002.windscribe.com", "weight": 5 }
+                    { "hostname": "ams-001.windscribe.com", "weight": 10, "health": 20 },
+                    { "hostname": "evil.example.com", "weight": 99, "health": 1 },
+                    { "hostname": "ams-002.windscribe.com", "weight": 5, "health": 4 }
                 ]
             }]
         }]);
@@ -613,6 +647,38 @@ mod tests {
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].hostnames().len(), 2);
         assert_eq!(list[0].hosts[0].hostname, "ams-001.windscribe.com");
+        // beta.15: group + host load (`health`) is parsed as-is.
+        assert_eq!(list[0].load_pct, Some(12));
+        assert_eq!(list[0].hosts[0].load_pct, Some(20));
+        assert_eq!(list[0].hosts[1].load_pct, Some(4));
+    }
+
+    #[test]
+    fn server_load_absent_or_invalid_is_none_not_fabricated() {
+        let data = json!([{
+            "name": "Germany", "country_code": "DE", "premium_only": 0,
+            "groups": [
+                { "id": 2, "city": "Frankfurt", "nick": "Castle", "pro": 0,
+                  "hosts": [
+                    { "hostname": "fra-001.windscribe.com", "weight": 1 },
+                    { "hostname": "fra-002.windscribe.com", "weight": 1, "health": 140 }
+                  ] },
+                { "id": 3, "city": "Berlin", "nick": "Wall", "pro": 0,
+                  "hosts": [
+                    { "hostname": "ber-001.windscribe.com", "weight": 1, "health": 10 },
+                    { "hostname": "ber-002.windscribe.com", "weight": 1, "health": 20 }
+                  ] }
+            ]
+        }]);
+        let list = parse_server_list(&data).expect("parse");
+        let frankfurt = list.iter().find(|s| s.id == 2).expect("frankfurt");
+        assert_eq!(frankfurt.load_pct, None);
+        assert!(frankfurt.hosts.iter().all(|h| h.load_pct.is_none()));
+        // No group health: mean of measured host loads (10, 20).
+        let berlin = list.iter().find(|s| s.id == 3).expect("berlin");
+        assert_eq!(berlin.load_pct, Some(15));
+        // Emptier host is preferred at equal weight.
+        assert_eq!(berlin.hosts[0].hostname, "ber-001.windscribe.com");
     }
 
     #[test]

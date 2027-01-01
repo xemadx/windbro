@@ -1,3 +1,23 @@
+## 2.0.0-beta.15 — real Windscribe server load indicator
+
+- The server-list API carries a real load figure: the `health`
+  field on each group/host is the server load as a percent of
+  capacity (0 = idle, 100 = full; lower is emptier), verified
+  against the live API (200/201 groups measured, values 0-56 at
+  check time). Badban now parses it (group value, host values;
+  out-of-range or absent stays absent — no fabricated numbers).
+- Minimal chic indicator, like the official app: four tiny bars
+  plus a coloured percent (green < 30%, amber 30-59%, red >= 60%)
+  next to the ping in every server row, and a slightly larger
+  "selected server load" pill in the hero card on the Windscribe
+  tab. It refreshes with the server list (Refresh button).
+- Host preference at equal API weight now picks the emptier host
+  first. Everything from beta.14 (stability/IP pinning, tab lock,
+  quality check) is unchanged.
+- CI: fresh install, upgrade over published beta.14, full test
+  suite, screenshots of the server list / hero with the load
+  indicator.
+
 ## 2.0.0-beta.14 — stable IP, MASQUE HTTP/2 fix, tab lock, quality check
 
 - Stability first: no periodic mechanism reconnects or reselects a

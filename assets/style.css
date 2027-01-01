@@ -561,3 +561,27 @@ button:disabled { cursor: default !important; }
 }
 .quality-recommend-title { font-size: 13.5px; font-weight: 900; color: #ccfbf1; line-height: 1.9; }
 .quality-apply { margin-top: 10px; }
+
+/* beta.15: minimal server-load indicator (real API health %) */
+.load {
+  display: inline-flex; align-items: flex-end; gap: 5px; flex: none;
+  padding: 3px 7px; border-radius: 999px; direction: ltr; unicode-bidi: isolate;
+  background: rgba(7, 12, 24, 0.55); border: 1px solid rgba(148, 178, 255, 0.08);
+}
+.load-bars { display: inline-flex; align-items: flex-end; gap: 1.5px; height: 11px; }
+.load-bar { width: 3px; border-radius: 1px; background: rgba(148, 163, 184, 0.28); }
+.load-bar:nth-child(1) { height: 4px; }
+.load-bar:nth-child(2) { height: 6px; }
+.load-bar:nth-child(3) { height: 8.5px; }
+.load-bar:nth-child(4) { height: 11px; }
+.load-good .load-bar.on { background: #4ade80; }
+.load-mid .load-bar.on { background: #fbbf24; }
+.load-busy .load-bar.on { background: #f87171; }
+.load-num { font-size: 11px; font-weight: 700; line-height: 1; }
+.load-good .load-num { color: #4ade80; }
+.load-mid .load-num { color: #fbbf24; }
+.load-busy .load-num { color: #f87171; }
+.hero-load { display: flex; align-items: center; justify-content: center; gap: 7px; margin-top: 7px; }
+.hero-load-label { color: var(--muted); font-size: 11px; font-weight: 700; }
+.load-large { padding: 4px 9px; }
+.load-large .load-num { font-size: 12.5px; }

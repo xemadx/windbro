@@ -95,17 +95,21 @@ const fn demo_scene() -> Option<String> {
 fn demo_servers() -> Vec<DataCenter> {
     use crate::models::ProxyHost;
     let make =
-        |id, code: &str, country: &str, city: &str, nick: &str, pro, host: &str| DataCenter {
-            id,
-            country_code: code.into(),
-            country_name: country.into(),
-            city: city.into(),
-            nick: nick.into(),
-            pro_only: pro,
-            hosts: vec![ProxyHost {
-                hostname: host.into(),
-                weight: 1,
-            }],
+        |id, code: &str, country: &str, city: &str, nick: &str, pro, host: &str, load_pct: u8| {
+            DataCenter {
+                id,
+                country_code: code.into(),
+                country_name: country.into(),
+                city: city.into(),
+                nick: nick.into(),
+                pro_only: pro,
+                load_pct: Some(load_pct),
+                hosts: vec![ProxyHost {
+                    hostname: host.into(),
+                    weight: 1,
+                    load_pct: Some(load_pct),
+                }],
+            }
         };
     vec![
         make(
@@ -116,6 +120,7 @@ fn demo_servers() -> Vec<DataCenter> {
             "Canal",
             false,
             "ams-001.windscribe.com",
+            6,
         ),
         make(
             2,
@@ -125,6 +130,7 @@ fn demo_servers() -> Vec<DataCenter> {
             "Castle",
             false,
             "fra-001.windscribe.com",
+            18,
         ),
         make(
             3,
@@ -134,6 +140,7 @@ fn demo_servers() -> Vec<DataCenter> {
             "Crumpets",
             false,
             "lon-001.windscribe.com",
+            9,
         ),
         make(
             4,
@@ -143,6 +150,7 @@ fn demo_servers() -> Vec<DataCenter> {
             "Jardin",
             true,
             "par-001.windscribe.com",
+            34,
         ),
         make(
             5,
@@ -152,6 +160,7 @@ fn demo_servers() -> Vec<DataCenter> {
             "Empire",
             false,
             "nyc-001.windscribe.com",
+            52,
         ),
         make(
             6,
@@ -161,6 +170,7 @@ fn demo_servers() -> Vec<DataCenter> {
             "Ottoman",
             true,
             "ist-001.windscribe.com",
+            71,
         ),
     ]
 }
@@ -521,6 +531,64 @@ const fn ping_class(ping: Option<Option<u32>>) -> &'static str {
         Some(Some(ms)) if ms < 350 => "ping mid",
         Some(Some(_)) => "ping bad",
         _ => "ping none",
+    }
+}
+
+/// Persian digits for the load percent (beta.15); Latin in English.
+fn load_pct_label(load_pct: u8, lang: Language) -> String {
+    match lang {
+        Language::Fa => {
+            let digits: String = load_pct
+                .to_string()
+                .chars()
+                .map(|c| match c {
+                    '0' => '۰',
+                    '1' => '۱',
+                    '2' => '۲',
+                    '3' => '۳',
+                    '4' => '۴',
+                    '5' => '۵',
+                    '6' => '۶',
+                    '7' => '۷',
+                    '8' => '۸',
+                    '9' => '۹',
+                    other => other,
+                })
+                .collect();
+            format!("٪{digits}")
+        }
+        Language::En => format!("{load_pct}%"),
+    }
+}
+
+/// Minimal load indicator (beta.15): four tiny bars + percent,
+/// coloured by how busy the server is. Real API `health` data
+/// only — rendered solely when the API supplied a value.
+fn load_indicator(load_pct: u8, lang: Language, large: bool) -> Element {
+    let level = DataCenter::load_level(load_pct);
+    let filled = DataCenter::load_bars(load_pct);
+    let label = load_pct_label(load_pct, lang);
+    let title = match lang {
+        Language::Fa => format!(
+            "شلوغی سرور: {} — کمتر یعنی خلوت‌تر",
+            load_pct_label(load_pct, lang)
+        ),
+        Language::En => format!("Server load: {load_pct}% — lower is emptier"),
+    };
+    let class = if large {
+        format!("load load-{level} load-large")
+    } else {
+        format!("load load-{level}")
+    };
+    rsx! {
+        span { class: "{class}", title: "{title}",
+            span { class: "load-bars", aria_hidden: "true",
+                for i in 1..=4_u8 {
+                    span { class: if i <= filled { "load-bar on" } else { "load-bar" } }
+                }
+            }
+            span { class: "load-num", "{label}" }
+        }
     }
 }
 
@@ -2073,12 +2141,16 @@ fn login_view(mut s: UiSignals, lang: Language, service: Option<Service>) -> Ele
 // Main view
 // ---------------------------------------------------------------------------
 
-fn selected_hint(s: &UiSignals, lang: Language) -> String {
+fn selected_server(s: &UiSignals) -> Option<DataCenter> {
     let servers = (s.servers)();
-    let chosen = (s.selected_id)()
-        .and_then(|id| servers.iter().find(|srv| srv.id == id))
-        .or_else(|| servers.first());
-    chosen.map_or_else(
+    (s.selected_id)()
+        .and_then(|id| servers.iter().find(|srv| srv.id == id).cloned())
+        .or_else(|| servers.first().cloned())
+}
+
+fn selected_hint(s: &UiSignals, lang: Language) -> String {
+    let chosen = selected_server(s);
+    chosen.as_ref().map_or_else(
         || {
             lang.pick("سرورها در حال بارگذاری…", "Loading servers…")
                 .to_owned()
@@ -2974,6 +3046,16 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
                 }
                 div { class: "status-title", "{status_title}" }
                 div { class: "status-sub", "{status_sub}" }
+                if (s.tab)() == Tab::Windscribe {
+                    if let Some(load_pct) = selected_server(&s).and_then(|srv| srv.load_pct) {
+                        div { class: "hero-load",
+                            span { class: "hero-load-label",
+                                {t("شلوغی سرور انتخابی", "Selected server load")}
+                            }
+                            {load_indicator(load_pct, lang, true)}
+                        }
+                    }
+                }
                 if let Some(ip) = public_ip {
                     div { class: "ip-line", "{ip}" }
                 }
@@ -3362,6 +3444,9 @@ fn server_row(
                     }
                 }
                 div { class: "server-meta", "{server.display_name()}" }
+            }
+            if let Some(load_pct) = server.load_pct {
+                {load_indicator(load_pct, lang, false)}
             }
             span { class: ping_class(ping), "{ping_text}" }
             button {
