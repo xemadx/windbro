@@ -2664,9 +2664,13 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
             t("متصل", "Online").to_owned(),
         ),
         PowerVisual::Off => match &state {
-            ConnectionState::Failed { message } => (
+            ConnectionState::Failed { .. } => (
                 t("اتصال برقرار نشد", "Connection failed").to_owned(),
-                friendly_raw(message, lang),
+                t(
+                    "علت و قدم بعدی در باکس زیر آمده است.",
+                    "The reason and next steps are in the box below.",
+                )
+                .to_owned(),
                 t("خطا", "Failed").to_owned(),
             ),
             _ => (
@@ -3214,6 +3218,7 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
                         {t("این تنظیمات بین هر دو تب مشترک است.",
                            "These settings are shared between both tabs.")}
                     }
+                    {quality_section(s, lang, service.as_ref())}
                     div { class: "setting-item",
                         div {
                             div { class: "setting-text", {t("ترکیب با Aether برای UDP (تب Windscribe)", "Combine with Aether for UDP (Windscribe tab)")} }
@@ -3262,7 +3267,6 @@ fn main_view(mut s: UiSignals, lang: Language, service: Option<&Service>) -> Ele
                             },
                         }
                     }
-                    {quality_section(s, lang, service.as_ref())}
                     {scanner_section(s, lang, service.as_ref())}
                     div { class: "setting-desc",
                         {t("Aether یک برنامه جدا و دست‌نخورده با لایسنس AGPL-3.0 است؛ سورس: github.com/CluvexStudio/Aether",
