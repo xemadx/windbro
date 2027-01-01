@@ -737,8 +737,13 @@ jobs:
           $pipeName = "WindBro.Helper.CI$PID"
           $helper = Start-Process "$stage\Badban.exe" -ArgumentList "--helper", $pipeName, $PID -PassThru
           function Send-Helper($json) {
-            $out = & "$stage\Badban.exe" --helper-request $pipeName $json
-            if ($LASTEXITCODE -ne 0) { throw "helper-request failed: $out" }
+            $encoded = "b64:" + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($json))
+            $errFile = "$env:RUNNER_TEMP\helper-request.err"
+            $out = & "$stage\Badban.exe" --helper-request $pipeName $encoded 2>$errFile
+            if ($LASTEXITCODE -ne 0) {
+              $errText = Get-Content $errFile -Raw -ErrorAction SilentlyContinue
+              throw "helper-request failed ($LASTEXITCODE): $out $errText"
+            }
             return (($out | Select-Object -Last 1) | ConvertFrom-Json)
           }
           try {

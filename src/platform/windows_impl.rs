@@ -1236,6 +1236,20 @@ impl HelperClient {
 /// itself instead of weakening that check for a script.
 #[cfg(feature = "demo")]
 pub fn helper_request_cli(pipe_name: &str, request_json: &str) -> Result<String> {
+    // CI passes the request base64-encoded: PowerShell mangles raw
+    // JSON quotes when calling a native exe.
+    let decoded;
+    let request_json = if let Some(encoded) = request_json.strip_prefix("b64:") {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .map_err(|e| Error::Helper(format!("decode helper request: {e}")))?;
+        decoded = String::from_utf8(bytes)
+            .map_err(|e| Error::Helper(format!("helper request is not UTF-8: {e}")))?;
+        &decoded
+    } else {
+        request_json
+    };
     let request: HelperRequest = serde_json::from_str(request_json)
         .map_err(|e| Error::Helper(format!("invalid helper request json: {e}")))?;
     let client = HelperClient {
